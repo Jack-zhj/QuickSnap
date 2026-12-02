@@ -1,0 +1,31 @@
+# 构建产物（体积大、可重新生成）
+build/
+dist/
+*.spec.bak
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 测试截图与临时诊断文件
+test_screenshots/
+_*.py
+_*.png
+
+# 本地上传辅助脚本（含个人仓库地址，不上传）
+push_to_github.bat
+
+# 本地设置/日志（含个人路径信息，不应上传）
+*.log
+settings.ini
+
+# 打包临时目录
+_vtest/
+dist2/
+dist3/
+build2/
+build3/
+
+# 本地上传说明文档
+GITHUB_上传说明.md

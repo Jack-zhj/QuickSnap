@@ -1,0 +1,1943 @@
+# -*- coding: utf-8 -*-
+"""
+QuickSnap - 轻量截图工具
+- 启动后驻留系统托盘，关闭/最小化不退出
+- F1 / fn+F1 截图进编辑页；自定义热键截图直接进剪贴板
+- 全局热键唤出矩形框选截图（自动选择可用组合，支持多显示器）
+- 截图后可标注：文字、直线、箭头、矩形框、椭圆框，支持撤销/保存/复制
+- OCR：工具栏 OCR 工具，在截图上框选区域，调用 Windows 系统 OCR 离线识别（零模型、轻量）
+"""
+
+import ctypes
+import math
+import os
+import sys
+from ctypes import wintypes
+from datetime import datetime
+
+from PyQt5.QtCore import (
+    QObject, QPoint, QRect, QSettings, QStandardPaths, QThread, QTimer, Qt, pyqtSignal,
+)
+from PyQt5.QtGui import (
+    QBrush, QColor, QCursor, QFont, QGuiApplication, QIcon, QImage,
+    QLinearGradient, QPainter, QPen, QPixmap, QRegion, QTextCharFormat, QTextCursor,
+    QTextDocument,
+)
+from PyQt5.QtWidgets import (
+    QAction, QApplication, QButtonGroup, QCheckBox, QColorDialog,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMenu,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QSystemTrayIcon, QTextEdit,
+    QVBoxLayout, QWidget, QMainWindow,
+)
+
+
+APP_NAME = "QuickSnap"
+HOTKEY_ID = 1
+F1_HOTKEY_ID = 10
+ALT_CLIP_BASE = 20
+VK_F1 = 0x70
+WM_HOTKEY = 0x0312
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+VK_S = 0x53
+
+# 按优先级尝试，避开被其它软件占用的热键
+HOTKEY_CANDIDATES = [
+    ("Ctrl+Alt+A", MOD_CONTROL | MOD_ALT, 0x41),
+    ("Ctrl+Alt+X", MOD_CONTROL | MOD_ALT, 0x58),
+    ("Ctrl+Shift+S", MOD_CONTROL | MOD_SHIFT, VK_S),
+    ("Ctrl+Alt+Q", MOD_CONTROL | MOD_ALT, 0x51),
+]
+DEFAULT_CLIP_MODS = MOD_ALT
+DEFAULT_CLIP_VK = 0x41  # A
+HANDLE_HIT = 12        # 手柄命中半径（像素），放大以便拖动
+TEXT_MIN_W = 60        # 文本框最小宽高
+TEXT_MIN_H = 32
+
+# 各方向手柄对应的鼠标指针
+RESIZE_CURSORS = {
+    "left": Qt.SizeHorCursor, "right": Qt.SizeHorCursor,
+    "top": Qt.SizeVerCursor, "bottom": Qt.SizeVerCursor,
+    "tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
+    "tr": Qt.SizeBDiagCursor, "bl": Qt.SizeBDiagCursor,
+}
+
+# 各工具的上下文提示（随工具切换显示在状态栏）
+TOOL_HINTS = {
+    "text": "文字：单击新建 · 双击编辑 · 拖动手柄缩放 · 选中后可改颜色字号",
+    "line": "直线：按住左键拖动绘制，颜色 / 线宽在上方设置",
+    "arrow": "箭头：拖动绘制，箭头指向松开处",
+    "rect": "矩形框：按住左键拖出矩形",
+    "ellipse": "椭圆框：按住左键拖出椭圆",
+    "mosaic": "马赛克：拖出矩形区域打码，线宽越大颗粒越粗",
+    "stamp": "图章：拖框取样 → 点击粘贴(可连续) → 拖动/拉手柄移动缩放覆盖 · Esc 取消",
+    "pen": "画笔：按住左键自由绘制，颜色 / 线宽在上方设置",
+    "eraser": "橡皮擦：按住左键擦除标注露出原图，线宽越大橡皮越粗",
+    "ocr": "OCR 识别：在图片上拖框选中文字区域，松开即离线识别（0 或 Ctrl+Shift+O 切换）",
+}
+SHORTCUTS = "1文字 2直线 3矩形 4椭圆 5箭头 6马赛克 7图章 8画笔 9橡皮 0OCR · Ctrl+Z撤销 Ctrl+S保存 Ctrl+C复制"
+
+
+def hit_resize_handle(rect, pos, radius=HANDLE_HIT):
+    """判断 pos 落在 rect 的哪个手柄上，命中返回手柄名，否则 None。"""
+    x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+    near_l = abs(pos.x() - x) <= radius
+    near_r = abs(pos.x() - (x + w)) <= radius
+    near_t = abs(pos.y() - y) <= radius
+    near_b = abs(pos.y() - (y + h)) <= radius
+    # 角优先
+    if near_t and near_l:
+        return "tl"
+    if near_t and near_r:
+        return "tr"
+    if near_b and near_l:
+        return "bl"
+    if near_b and near_r:
+        return "br"
+    if near_l:
+        return "left"
+    if near_r:
+        return "right"
+    if near_t:
+        return "top"
+    if near_b:
+        return "bottom"
+    return None
+
+
+def resize_rect(rect, handle, dx, dy, min_w=TEXT_MIN_W, min_h=TEXT_MIN_H):
+    """按手柄和位移缩放矩形，保持最小尺寸。"""
+    r = QRect(rect)
+    if handle in ("left", "tl", "bl"):
+        r.setLeft(min(r.right() - min_w, r.left() + dx))
+    if handle in ("right", "tr", "br"):
+        r.setRight(max(r.left() + min_w, r.right() + dx))
+    if handle in ("top", "tl", "tr"):
+        r.setTop(min(r.bottom() - min_h, r.top() + dy))
+    if handle in ("bottom", "bl", "br"):
+        r.setBottom(max(r.top() + min_h, r.bottom() + dy))
+    return r
+
+
+def hotkey_text(mods, vk):
+    parts = []
+    if mods & MOD_CONTROL:
+        parts.append("Ctrl")
+    if mods & MOD_ALT:
+        parts.append("Alt")
+    if mods & MOD_SHIFT:
+        parts.append("Shift")
+    parts.append(chr(vk) if 0x41 <= vk <= 0x5A else "VK%d" % vk)
+    return "+".join(parts)
+
+
+def settings_file():
+    base = os.environ.get("APPDATA") or QStandardPaths.writableLocation(QStandardPaths.ConfigLocation)
+    folder = os.path.join(base, APP_NAME)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "settings.ini")
+
+
+def load_clip_hotkey():
+    s = QSettings(settings_file(), QSettings.IniFormat)
+    return (s.value("clip/mods", DEFAULT_CLIP_MODS, type=int),
+            s.value("clip/vk", DEFAULT_CLIP_VK, type=int))
+
+
+def save_clip_hotkey(mods, vk):
+    s = QSettings(settings_file(), QSettings.IniFormat)
+    s.setValue("clip/mods", int(mods))
+    s.setValue("clip/vk", int(vk))
+    s.sync()
+
+
+# ---------------------------------------------------------------- 图标
+def make_app_icon():
+    """纯代码绘制图标，打包后的 exe 不依赖外部图标文件。"""
+    size = 256
+    img = QImage(size, size, QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.Antialiasing)
+
+    grad = QLinearGradient(0, 0, size, size)
+    grad.setColorAt(0.0, QColor("#4F8DF7"))
+    grad.setColorAt(1.0, QColor("#1B4FD8"))
+    p.setBrush(QBrush(grad))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(8, 8, size - 16, size - 16, 56, 56)
+
+    pen = QPen(QColor("white"))
+    pen.setWidth(13)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    m, seg, end = 58, 48, size - 58
+    # 取景框四个角
+    p.drawLine(m, m + seg, m, m)
+    p.drawLine(m, m, m + seg, m)
+    p.drawLine(end - seg, m, end, m)
+    p.drawLine(end, m, end, m + seg)
+    p.drawLine(m, end - seg, m, end)
+    p.drawLine(m, end, m + seg, end)
+    p.drawLine(end - seg, end, end, end)
+    p.drawLine(end, end, end, end - seg)
+    # 中央镜头
+    p.drawEllipse(QPoint(size // 2, size // 2), 33, 33)
+    p.end()
+
+    icon = QIcon(QPixmap.fromImage(img))
+    for s in (16, 24, 32, 48, 64, 128, 256):
+        icon.addPixmap(QPixmap.fromImage(img).scaled(s, s, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    return icon
+
+
+# ---------------------------------------------------------------- 屏幕抓取
+def grab_screens():
+    """抓取所有显示器并拼成一张虚拟桌面图，返回 (QPixmap, 虚拟桌面 QRect)。"""
+    screens = QGuiApplication.screens()
+    if not screens:
+        return QPixmap(), QRect()
+
+    virtual = QRect()
+    for s in screens:
+        virtual = virtual.united(s.geometry())
+
+    canvas = QPixmap(virtual.size())
+    canvas.fill(Qt.black)
+    painter = QPainter(canvas)
+    for s in screens:
+        pm = s.grabWindow(0)
+        ratio = pm.devicePixelRatio()
+        if ratio and abs(ratio - 1.0) > 0.001:
+            pm = pm.scaled(int(pm.width() / ratio), int(pm.height() / ratio),
+                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if pm.size() == virtual.size():
+            g = s.geometry()
+            pm = pm.copy(QRect(g.x() - virtual.x(), g.y() - virtual.y(), g.width(), g.height()))
+        g = s.geometry()
+        painter.drawPixmap(g.x() - virtual.x(), g.y() - virtual.y(), pm)
+    painter.end()
+    return canvas, virtual
+
+
+# ---------------------------------------------------------------- 全局热键
+# Windows 热键消息必须由本线程的消息循环接收，故使用独立的 Win32 消息线程。
+WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
+                             wintypes.WPARAM, wintypes.LPARAM)
+WM_APP_QUIT = 0x8001
+WM_APP_REBIND = 0x8002
+ERROR_CLASS_ALREADY_EXISTS = 1410
+
+
+class MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM),
+        ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD),
+        ("pt", wintypes.POINT),
+    ]
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [
+        ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HANDLE),
+        ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+        ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
+class HotKeyWorker(QObject):
+    triggered = pyqtSignal()          # 原候选热键：截图进编辑
+    editor_triggered = pyqtSignal()   # F1：截图进编辑
+    clipboard_triggered = pyqtSignal()  # Alt+A~L：截图直接进剪贴板
+    status = pyqtSignal(dict)
+
+    def __init__(self):
+        super().__init__()
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        self.user32 = u
+        u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM]
+        u.DefWindowProcW.restype = wintypes.LPARAM
+        u.GetMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND,
+                                  wintypes.UINT, wintypes.UINT]
+        self.hwnd = None
+        self.registered_ids = []
+        self.states = {"editor": "", "f1": False, "clip": ""}
+        self._wndproc = WNDPROC(self._on_message)
+
+    def _on_message(self, hwnd, msg, wparam, lparam):
+        if msg == WM_HOTKEY:
+            if wparam == F1_HOTKEY_ID:
+                self.editor_triggered.emit()
+            elif wparam == ALT_CLIP_BASE:
+                self.clipboard_triggered.emit()
+            else:
+                self.triggered.emit()
+        elif msg == WM_APP_QUIT:
+            self.user32.PostQuitMessage(0)
+        elif msg == WM_APP_REBIND:
+            self._do_rebind(int(wparam), int(lparam))
+        return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def run(self):
+        try:
+            u = self.user32
+            hinst = ctypes.windll.kernel32.GetModuleHandleW(None)
+            class_name = "QuickSnapHotKey_%d" % os.getpid()
+            wc = WNDCLASSW()
+            wc.lpfnWndProc = self._wndproc
+            wc.hInstance = hinst
+            wc.lpszClassName = class_name
+            if not u.RegisterClassW(ctypes.byref(wc)):
+                if ctypes.get_last_error() != ERROR_CLASS_ALREADY_EXISTS:
+                    self.status.emit(dict(self.states))
+                    return
+            # HWND_MESSAGE：消息专用窗口，不显示、不占任务栏
+            self.hwnd = u.CreateWindowExW(0, class_name, "QuickSnap", 0, 0, 0, 0, 0,
+                                          wintypes.HWND(-3), None, hinst, None)
+            states = self.states
+            for i, (text, mods, vk) in enumerate(HOTKEY_CANDIDATES):
+                if u.RegisterHotKey(self.hwnd, HOTKEY_ID + i, mods, vk):
+                    self.registered_ids.append(HOTKEY_ID + i)
+                    states["editor"] = text
+                    break
+            # F1（笔记本上 fn+F1 若映射为 F1 扫描码同样有效）
+            if u.RegisterHotKey(self.hwnd, F1_HOTKEY_ID, 0, VK_F1):
+                self.registered_ids.append(F1_HOTKEY_ID)
+                states["f1"] = True
+            # 用户自定义的剪贴板热键（只注册这一个）
+            mods, vk = load_clip_hotkey()
+            if u.RegisterHotKey(self.hwnd, ALT_CLIP_BASE, mods, vk):
+                self.registered_ids.append(ALT_CLIP_BASE)
+                states["clip"] = hotkey_text(mods, vk)
+            self.status.emit(dict(states))
+            msg = MSG()
+            while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                u.TranslateMessage(ctypes.byref(msg))
+                u.DispatchMessageW(ctypes.byref(msg))
+        except Exception:
+            self.status.emit(dict(self.states))
+
+    def _do_rebind(self, mods, vk):
+        """在工作线程内注销旧热键并注册新热键，仅保留用户保存的这一个组合。"""
+        if not self.hwnd:
+            return
+        u = self.user32
+        if ALT_CLIP_BASE in self.registered_ids:
+            u.UnregisterHotKey(self.hwnd, ALT_CLIP_BASE)
+            self.registered_ids.remove(ALT_CLIP_BASE)
+        label = ""
+        if mods and vk and u.RegisterHotKey(self.hwnd, ALT_CLIP_BASE, mods, vk):
+            self.registered_ids.append(ALT_CLIP_BASE)
+            label = hotkey_text(mods, vk)
+        self.states["clip"] = label
+        self.status.emit(dict(self.states))
+
+    def stop(self):
+        if self.hwnd:
+            for hid in self.registered_ids:
+                self.user32.UnregisterHotKey(self.hwnd, hid)
+            self.user32.PostMessageW(self.hwnd, WM_APP_QUIT, 0, 0)
+
+
+# ---------------------------------------------------------------- OCR（Windows 系统内置引擎，纯离线）
+# Windows.Media.Ocr：系统自带引擎，零模型、零推理引擎、完全离线。
+# 稳定性要点：WinRT 是 COM 组件，引擎/图片/结果对象必须在同一个协程内创建、
+# 使用、解析为纯字符串后即释放；不要在协程外持有或访问这些 COM 对象，也不要
+# 用 gc.collect() 强制回收（会与 Qt 消息循环争用导致崩溃/空结果）。
+
+
+def _tidy_ocr_text(text):
+    """系统 OCR 会在中文字符间插入空格，这里按规则清理。"""
+    import re
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
+    text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z0-9])", "", text)
+    text = re.sub(r"(?<=[A-Za-z0-9])\s+(?=[\u4e00-\u9fff])", "", text)
+    return text.strip()
+
+
+def qimage_to_bgra_bytes(img):
+    """QImage 转 BGRA 原始字节，供 WinRT SoftwareBitmap 使用。"""
+    if img.isNull():
+        raise ValueError("图片为空，无法识别")
+    img = img.convertToFormat(QImage.Format_ARGB32)
+    w, h = img.width(), img.height()
+    ptr = img.bits()
+    if ptr is None:
+        raise ValueError("图片像素数据不可用")
+    ptr.setsize(h * w * 4)
+    buf = bytes(ptr)
+    # Qt ARGB32 内存布局为 BGRA（小端），恰好匹配 BitmapPixelFormat.BGRA8
+    return buf, w, h
+
+
+def _ocr_once(pixmap):
+    """单次识别：新建引擎与位图，识别完成即释放。返回 (行文本列表, 错误信息)。"""
+    engine = None
+    try:
+        import asyncio
+        from winrt.windows.media.ocr import OcrEngine
+        from winrt.windows.graphics.imaging import (
+            SoftwareBitmap, BitmapPixelFormat, BitmapAlphaMode)
+        from winrt.windows.storage.streams import DataWriter
+
+        engine = OcrEngine.try_create_from_user_profile_languages()
+        if engine is None:
+            return [], "系统未安装中文 OCR 语言包（设置 → 时间和语言 → 语言 → 添加中文）"
+
+        raw, w, h = qimage_to_bgra_bytes(pixmap.toImage())
+
+        async def _recognize():
+            writer = DataWriter()
+            writer.write_bytes(raw)
+            bitmap = SoftwareBitmap(BitmapPixelFormat.BGRA8, w, h,
+                                    BitmapAlphaMode.PREMULTIPLIED)
+            bitmap.copy_from_buffer(writer.detach_buffer())
+            return await engine.recognize_async(bitmap)
+
+        result = asyncio.run(_recognize())
+        lines = []
+        if result and getattr(result, "lines", None):
+            for line in result.lines:
+                txt = _tidy_ocr_text(line.text)
+                if txt:
+                    lines.append(txt)
+        return lines, ""
+    except Exception as exc:
+        return [], str(exc)
+    finally:
+        engine = None  # 依赖引用计数释放，不做 gc.collect（避免与 Qt 消息循环争用）
+
+
+def _ocr_upscale(pixmap, scale, pad):
+    """放大图片并加白边。Windows OCR 对文字像素高度敏感，小图放大后识别率显著提升。"""
+    img = pixmap
+    if scale != 1:
+        img = img.scaled(max(1, img.width() * scale), max(1, img.height() * scale),
+                         Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    if pad:
+        canvas = QPixmap(img.width() + pad * 2, img.height() + pad * 2)
+        canvas.fill(Qt.white)
+        p = QPainter(canvas)
+        p.drawPixmap(pad, pad, img)
+        p.end()
+        img = canvas
+    return img
+
+
+def recognize_pixmap(pixmap):
+    """调用系统 OCR 识别图片，返回 (行文本列表, 错误信息)。
+
+    Windows.Media.Ocr 对文字像素高度敏感：框选小区域时经常返回空结果。
+    这里先试原图，若没有识别到文字，则用多种放大倍数 + 白边重试，
+    大幅提升小区域识别成功率。所有异步都在主线程事件循环完成。
+    """
+    if pixmap is None or pixmap.isNull():
+        return [], "图片为空，无法识别"
+
+    last_error = ""
+    # 候选策略：(放大倍数, 白边像素)。原图优先，命中即返回。
+    strategies = [(1, 0), (2, 8), (4, 12), (3, 0), (2, 0)]
+    seen = set()
+    for scale, pad in strategies:
+        key = (scale, pad)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidate = _ocr_upscale(pixmap, scale, pad)
+        lines, error = _ocr_once(candidate)
+        if lines:
+            return lines, ""
+        if error:
+            last_error = error
+    if last_error:
+        return [], "识别失败：" + last_error
+    # 所有策略都没识别出文字：多半是框选区域本身没有文字
+    return [], "未识别到文字，请框选包含清晰文字的区域（框选大一些更易识别）"
+
+
+class OCRResultDialog(QDialog):
+    """展示 OCR 识别结果，支持一键复制与保存为 txt。"""
+
+    def __init__(self, lines, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("OCR 识别结果 - " + APP_NAME)
+        self.setWindowIcon(parent.windowIcon() if parent and parent.windowIcon() else QIcon())
+        self.resize(520, 380)
+        self.lines = lines
+        self.setStyleSheet("""
+            QDialog { background: #EEF2F7; }
+            QTextEdit { background: #FFFFFF; border: 1px solid #D3DEEB;
+                        border-radius: 6px; padding: 8px; font-size: 13px; color: #1E293B; }
+            QPushButton { background: #F4F7FB; border: 1px solid #D3DEEB; border-radius: 6px;
+                          padding: 6px 14px; color: #334155; }
+            QPushButton:hover { background: #E6F0FF; border-color: #93C5FD; }
+            QLabel { color: #475569; font-size: 12px; }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        if lines:
+            text = "\n".join(lines)
+            tip = "识别到 %d 行文字" % len(lines)
+        else:
+            text = ""
+            tip = "未识别到文字"
+        layout.addWidget(QLabel(tip))
+
+        self.text_edit = QTextEdit()
+        self.text_edit.setPlainText(text)
+        self.text_edit.setReadOnly(True)
+        layout.addWidget(self.text_edit)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        copy_btn = QPushButton("复制文字")
+        copy_btn.clicked.connect(self._copy)
+        row.addWidget(copy_btn)
+        save_btn = QPushButton("保存 TXT")
+        save_btn.clicked.connect(self._save)
+        row.addWidget(save_btn)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.text_edit.toPlainText())
+
+    def _save(self):
+        folder = screenshot_dir()
+        default = os.path.join(folder, "OCR_%s.txt" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        path, _ = QFileDialog.getSaveFileName(self, "保存识别文字", default, "文本文件 (*.txt)")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.text_edit.toPlainText())
+        except Exception as exc:
+            QMessageBox.warning(self, "保存失败", str(exc))
+
+
+# ---------------------------------------------------------------- 快捷键设置
+class HotkeySettingsDialog(QDialog):
+    def __init__(self, mods, vk, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("快捷键设置 - " + APP_NAME)
+        layout = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        self.cb_ctrl = QCheckBox("Ctrl")
+        self.cb_alt = QCheckBox("Alt")
+        self.cb_shift = QCheckBox("Shift")
+        for cb in (self.cb_ctrl, self.cb_alt, self.cb_shift):
+            cb.stateChanged.connect(self._update_preview)
+            row.addWidget(cb)
+        row.addWidget(QLabel("字母键"))
+        self.key_combo = QComboBox()
+        self.key_combo.addItems([chr(c) for c in range(0x41, 0x5B)])
+        self.key_combo.currentIndexChanged.connect(self._update_preview)
+        row.addWidget(self.key_combo)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.preview = QLabel()
+        layout.addWidget(self.preview)
+        hint = QLabel("保存后仅此组合用于「截图到剪贴板」；截图进编辑仍用 F1 或 Ctrl+Alt+A。")
+        hint.setStyleSheet("color:#64748B;")
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.cb_ctrl.setChecked(bool(mods & MOD_CONTROL))
+        self.cb_alt.setChecked(bool(mods & MOD_ALT))
+        self.cb_shift.setChecked(bool(mods & MOD_SHIFT))
+        self.key_combo.setCurrentIndex(vk - 0x41 if 0x41 <= vk <= 0x5A else 0)
+        self._update_preview()
+        self.resize(420, 120)
+
+    def result_mods(self):
+        mods = 0
+        if self.cb_ctrl.isChecked():
+            mods |= MOD_CONTROL
+        if self.cb_alt.isChecked():
+            mods |= MOD_ALT
+        if self.cb_shift.isChecked():
+            mods |= MOD_SHIFT
+        return mods
+
+    def result_vk(self):
+        return 0x41 + self.key_combo.currentIndex()
+
+    def _update_preview(self):
+        self.preview.setText("当前设置：<b>%s</b>" % hotkey_text(self.result_mods(), self.result_vk()))
+
+    def _accept(self):
+        mods, vk = self.result_mods(), self.result_vk()
+        if mods == 0:
+            QMessageBox.warning(self, "快捷键设置", "请至少选择一个修饰键（Ctrl / Alt / Shift）。")
+            return
+        if any(mods == m and vk == v for _, m, v in HOTKEY_CANDIDATES):
+            QMessageBox.warning(self, "快捷键设置", "该组合与截图进编辑热键冲突，请换一个。")
+            return
+        self.accept()
+
+
+# ---------------------------------------------------------------- 框选窗口
+class CaptureOverlay(QWidget):
+    captured = pyqtSignal(QPixmap)
+    closed = pyqtSignal()
+
+    def __init__(self, hint=None):
+        super().__init__(None)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+
+        self.hint = hint or "拖动鼠标框选区域   |   Esc 取消"
+        self.fullpix, self.desktop_rect = grab_screens()
+        self.setGeometry(self.desktop_rect)
+        self.start = QPoint()
+        self.end = QPoint()
+        self.selecting = False
+        self.done = False
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self.fullpix)
+        if not self.selecting:
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 55))
+            painter.setPen(QColor(255, 255, 255))
+            font = QFont("Microsoft YaHei", 16)
+            font.setBold(True)
+            painter.setFont(font)
+            painter.drawText(self.rect(), Qt.AlignCenter, self.hint)
+        else:
+            sel = QRect(self.start, self.end).normalized()
+            region = QRegion(self.rect())
+            region = region.subtracted(QRegion(sel))
+            painter.setClipRegion(region)
+            painter.fillRect(self.rect(), QColor(0, 0, 0, 145))
+            painter.setClipping(False)
+            painter.setPen(QPen(QColor("#38BDF8"), 1, Qt.DashLine))
+            painter.drawRect(sel.adjusted(0, 0, -1, -1))
+            label = "%d x %d" % (sel.width(), sel.height())
+            p = sel.topLeft()
+            if p.y() < 22:
+                p.setY(p.y() + sel.height())
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#1E293B"))
+            painter.drawRect(p.x(), p.y() - 20, 88, 20)
+            painter.setPen(QColor("white"))
+            painter.setFont(QFont("Microsoft YaHei", 9))
+            painter.drawText(p.x() + 5, p.y() - 4, label)
+        painter.end()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.cancel()
+            return
+        if event.button() == Qt.LeftButton:
+            self.selecting = True
+            self.start = event.pos()
+            self.end = event.pos()
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.selecting:
+            self.end = event.pos()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or not self.selecting:
+            return
+        self.end = event.pos()
+        sel = QRect(self.start, self.end).normalized()
+        if sel.width() >= 3 and sel.height() >= 3:
+            self.done = True
+            self.captured.emit(self.fullpix.copy(sel))
+        else:
+            self.cancel()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancel()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.selecting:
+            sel = QRect(self.start, self.end).normalized()
+            if sel.width() >= 3 and sel.height() >= 3:
+                self.done = True
+                self.captured.emit(self.fullpix.copy(sel))
+            else:
+                self.cancel()
+
+    def cancel(self):
+        if not self.done:
+            self.done = True
+            self.closed.emit()
+        self.close()
+
+
+# ---------------------------------------------------------------- 画板
+class Canvas(QLabel):
+    def __init__(self, editor):
+        super().__init__()
+        self.editor = editor
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+        self.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+
+    def mousePressEvent(self, event):
+        self.editor.on_press(event.pos(), event.button())
+
+    def mouseMoveEvent(self, event):
+        self.editor.on_move(event.pos())
+
+    def mouseReleaseEvent(self, event):
+        self.editor.on_release(event.pos(), event.button())
+
+    def mouseDoubleClickEvent(self, event):
+        self.editor.on_double_click(event.pos())
+
+
+class TextEditor(QTextEdit):
+    """覆盖在画板上的就地富文本编辑器。
+
+    - 鼠标移到四边/四角时显示方向光标，可直接拖动缩放（输入文字时也能拉伸）
+    - 输入内容变多时自动向下增高；失焦或 Esc 后自动提交
+    """
+
+    def __init__(self, op, editor):
+        super().__init__(editor.canvas)
+        self.op = op
+        self.editor = editor
+        x, y, w, h = op["rect"]
+        self.setGeometry(x, y, w, h)
+        self.document().setDocumentMargin(2)
+        self.setHtml(op["html"])
+        self.setStyleSheet(
+            "QTextEdit{background:rgba(255,255,255,235);border:1px dashed #38BDF8;"
+            "selection-background-color:#93C5FD;}"
+        )
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMouseTracking(True)
+        self._resize_start = None
+        # 手动 setGeometry 添加的子控件不会自动显示，必须显式 show()
+        self.show()
+        self.raise_()
+        self.setFocus()
+        cursor = self.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        self.setTextCursor(cursor)
+        self.textChanged.connect(self._auto_grow)
+
+    def _sync_rect(self):
+        self.op["rect"] = (self.x(), self.y(), self.width(), self.height())
+
+    def _auto_grow(self):
+        """内容增多时自动增高，不覆盖用户手动缩小的尺寸。"""
+        if self._resize_start is not None:
+            return
+        needed = int(self.document().size().height()) + 8
+        if needed <= self.height():
+            return
+        max_h = self.editor.original.height() - self.y()
+        new_h = min(needed, max_h)
+        if new_h > self.height():
+            self.resize(self.width(), new_h)
+            self._sync_rect()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            handle = hit_resize_handle(self.rect(), event.pos())
+            if handle:
+                self._resize_start = (handle, QPoint(event.globalPos()), QRect(self.geometry()))
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._resize_start is not None:
+            handle, start, geo = self._resize_start
+            g = QPoint(event.globalPos())
+            r = resize_rect(geo, handle, g.x() - start.x(), g.y() - start.y())
+            bounds = QRect(0, 0, self.editor.original.width(), self.editor.original.height())
+            r = r.intersected(bounds)
+            if r.width() >= TEXT_MIN_W and r.height() >= TEXT_MIN_H:
+                self.setGeometry(r)
+                self._sync_rect()
+                self.op["manual"] = True
+            event.accept()
+            return
+        handle = hit_resize_handle(self.rect(), event.pos())
+        self.setCursor(RESIZE_CURSORS.get(handle, Qt.IBeamCursor))
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._resize_start is not None:
+            self._resize_start = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self.editor.commit_text_editor()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape or (
+                event.modifiers() & Qt.ControlModifier and event.key() == Qt.Key_Return):
+            self.editor.commit_text_editor()
+            return
+        super().keyPressEvent(event)
+
+
+# ---------------------------------------------------------------- 标注窗口
+class EditorWindow(QMainWindow):
+    def __init__(self, pixmap, icon):
+        super().__init__()
+        self.icon = icon
+        self.setWindowIcon(icon)
+        self.setWindowTitle("截图标注 - " + APP_NAME)
+        self.original = pixmap
+        self.ops = []
+        self.preview = None
+        # 记住上次使用的工具；首次打开默认 OCR（不再总是回到直线）
+        s = QSettings(settings_file(), QSettings.IniFormat)
+        saved_tool = s.value("editor/last_tool", "", type=str)
+        self.tool = saved_tool if saved_tool in TOOL_HINTS else "ocr"
+        self.color = QColor("#EF4444")
+        self.pen_width = 3
+        self.font_size = 20
+        self.pressing = False
+        self.text_editor = None
+        self.selected_op = None
+        self.drag_op = None
+        self.drag_handle = None
+        self.drag_start = QPoint()
+        self.drag_rect = QRect()
+        # 图章（区域克隆）状态
+        self.stamp_src = None            # 已取样的源区域 (x, y, w, h)
+        self.stamp_sampling = False      # 正在框选源区域
+        self.stamp_sample_start = QPoint()
+        self.stamp_sample_rect = QRect()
+        self.stamp_preview_pos = None    # 待粘贴时跟随鼠标的位置
+        self.stamp_drag_op = None        # 正在拖动的图章块
+        self.stamp_drag_orig = None
+        self.stamp_resize_op = None      # 正在缩放的图章块
+        self.stamp_resize_handle = None
+        self.stamp_resize_orig = None
+        self.ocr_busy = False
+        dpi = self.logicalDpiX() or 96
+        self.text_w = max(40, int(round(3.0 * dpi / 2.54)))
+        self.text_h = max(24, int(round(1.0 * dpi / 2.54)))
+        self.status_label = QLabel(TOOL_HINTS[self.tool] + "  |  " + SHORTCUTS)
+
+        self._build_ui()
+        self.refresh()
+        screen = QApplication.primaryScreen().availableGeometry()
+        w = min(pixmap.width() + 36, screen.width() - 80)
+        h = min(pixmap.height() + 140, screen.height() - 80)
+        self.resize(max(w, 560), max(h, 360))
+        self.move(screen.center().x() - self.width() // 2, screen.top() + 40)
+
+    STYLE_SHEET = """
+        QMainWindow { background: #EEF2F7; }
+        QWidget#toolbar {
+            background: #FFFFFF;
+            border: 1px solid #D8E1EC;
+            border-radius: 8px;
+            margin: 6px 8px 2px 8px;
+        }
+        QPushButton {
+            background: #F4F7FB; color: #334155;
+            border: 1px solid #D3DEEB; border-radius: 6px;
+            padding: 5px 10px; font-size: 12px;
+        }
+        QPushButton:hover { background: #E6F0FF; border-color: #93C5FD; }
+        QPushButton:pressed { background: #D6E6FF; }
+        QPushButton:checked {
+            background: #2563EB; color: #FFFFFF; border-color: #1D4ED8;
+        }
+        QPushButton#colorBtn {
+            background: #FFFFFF; border: 1px solid #D3DEEB;
+            padding: 2px; min-width: 30px;
+        }
+        QLabel { color: #475569; font-size: 12px; }
+        QLabel#section { color: #64748B; font-size: 11px; font-weight: bold; padding: 0 2px; }
+        QSpinBox {
+            background: #FFFFFF; border: 1px solid #D3DEEB; border-radius: 5px;
+            padding: 3px 6px; color: #1E293B; min-width: 46px;
+        }
+        QSpinBox:focus { border-color: #60A5FA; }
+        QFrame[frameShape="4"] { color: #D8E1EC; }  /* VLine 分隔 */
+        QScrollArea { background: #E4EAF2; border: none; }
+        QWidget#canvasWrap { background: #E4EAF2; }
+        QLabel#hint {
+            background: #FFFFFF; color: #475569; border: 1px solid #D8E1EC;
+            border-radius: 6px; padding: 5px 10px; margin: 2px 8px 6px 8px; font-size: 11px;
+        }
+    """
+
+    @staticmethod
+    def _separator():
+        line = QFrame()
+        line.setFrameShape(QFrame.VLine)
+        line.setFrameShadow(QFrame.Sunken)
+        line.setFixedHeight(20)
+        return line
+
+    def _build_ui(self):
+        self.setStyleSheet(self.STYLE_SHEET)
+
+        tool_widget = QWidget()
+        tool_widget.setObjectName("toolbar")
+        rows = QVBoxLayout(tool_widget)
+        rows.setContentsMargins(10, 8, 10, 8)
+        rows.setSpacing(7)
+
+        # 第一行：9 个绘制工具
+        row1 = QHBoxLayout()
+        row1.setSpacing(5)
+        lbl = QLabel("标注")
+        lbl.setObjectName("section")
+        row1.addWidget(lbl)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        for key, text in (("text", "文字 T"), ("line", "直线 L"),
+                          ("arrow", "箭头 A"), ("rect", "矩形 R"),
+                          ("ellipse", "椭圆 O"), ("mosaic", "马赛克 M"),
+                          ("stamp", "图章 S"), ("pen", "画笔 P"),
+                          ("eraser", "橡皮 E"), ("ocr", "OCR 识别")):
+            btn = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setChecked(key == self.tool)
+            btn.setProperty("tool", key)
+            # 统一最小高度，避免选中态尺寸跳动；宽度按内容自适应
+            btn.setMinimumHeight(26)
+            self.group.addButton(btn)
+            row1.addWidget(btn)
+        row1.addStretch(1)
+        self.group.buttonClicked.connect(self._on_tool_clicked)
+        rows.addLayout(row1)
+
+        # 第二行：样式设置 + 操作按钮
+        row2 = QHBoxLayout()
+        row2.setSpacing(5)
+        lbl2 = QLabel("样式")
+        lbl2.setObjectName("section")
+        row2.addWidget(lbl2)
+        self.color_btn = QPushButton()
+        self.color_btn.setObjectName("colorBtn")
+        self.color_btn.clicked.connect(self._pick_color)
+        self._update_color_btn()
+        row2.addWidget(self.color_btn)
+
+        row2.addWidget(QLabel("线宽"))
+        self.width_spin = QSpinBox()
+        self.width_spin.setRange(1, 30)
+        self.width_spin.setValue(self.pen_width)
+        self.width_spin.valueChanged.connect(self._on_setting_changed)
+        row2.addWidget(self.width_spin)
+
+        row2.addWidget(QLabel("字号"))
+        self.font_spin = QSpinBox()
+        self.font_spin.setRange(8, 96)
+        self.font_spin.setValue(self.font_size)
+        self.font_spin.valueChanged.connect(self._on_setting_changed)
+        row2.addWidget(self.font_spin)
+
+        row2.addWidget(self._separator())
+        lbl3 = QLabel("操作")
+        lbl3.setObjectName("section")
+        row2.addWidget(lbl3)
+        undo_btn = QPushButton("撤销")
+        undo_btn.setToolTip("撤销 Ctrl+Z")
+        undo_btn.clicked.connect(self.undo)
+        row2.addWidget(undo_btn)
+        copy_btn = QPushButton("复制")
+        copy_btn.setToolTip("复制到剪贴板 Ctrl+C")
+        copy_btn.clicked.connect(self.copy)
+        row2.addWidget(copy_btn)
+        save_btn = QPushButton("保存")
+        save_btn.setToolTip("保存图片 Ctrl+S")
+        save_btn.clicked.connect(self.save)
+        row2.addWidget(save_btn)
+        row2.addStretch(1)
+        rows.addLayout(row2)
+
+        self.canvas = Canvas(self)
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.canvas)
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setAlignment(Qt.AlignCenter)
+
+        self.status_label.setObjectName("hint")
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(tool_widget)
+        layout.addWidget(self.scroll)
+        layout.addWidget(self.status_label)
+        self.setCentralWidget(central)
+
+    def _on_tool_clicked(self, btn):
+        self.tool = btn.property("tool")
+        self.canvas.setCursor(Qt.IBeamCursor if self.tool == "text" else Qt.CrossCursor)
+        self.status_label.setText(TOOL_HINTS[self.tool] + "  |  " + SHORTCUTS)
+        s = QSettings(settings_file(), QSettings.IniFormat)
+        s.setValue("editor/last_tool", self.tool)
+        s.sync()
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(self.color, self, "选择标注颜色")
+        if c.isValid():
+            self.color = c
+            self._update_color_btn()
+            self._apply_text_format(color=c)
+
+    def _update_color_btn(self):
+        """画一个调色板图标（含当前颜色指示点）作为按钮图标。"""
+        from PyQt5.QtCore import QSize
+        pm = QPixmap(22, 22)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        # 调色板外圈（白底描边）
+        p.setPen(QPen(QColor("#64748B"), 1.4))
+        p.setBrush(QBrush(QColor("#FFFFFF")))
+        p.drawEllipse(1, 1, 20, 20)
+        # 调色板上的彩色斑点
+        for (cx, cy, col) in ((7, 7, "#EF4444"), (14, 6, "#F59E0B"),
+                              (17, 12, "#22C55E"), (6, 14, "#3B82F6")):
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(col)))
+            p.drawEllipse(cx - 2, cy - 2, 4, 4)
+        # 中央大圆点显示当前选中的颜色
+        p.setPen(QPen(QColor("#334155"), 1.2))
+        p.setBrush(QBrush(self.color))
+        p.drawEllipse(8, 8, 7, 7)
+        p.end()
+        self.color_btn.setIcon(QIcon(pm))
+        self.color_btn.setIconSize(QSize(22, 22))
+        self.color_btn.setToolTip("标注颜色：" + self.color.name() + "（点击更换）")
+
+    def _on_setting_changed(self):
+        self.pen_width = self.width_spin.value()
+        self.font_size = self.font_spin.value()
+        self._apply_text_format(size=self.font_size)
+
+    # ---------- 绘制 ----------
+    def render(self):
+        out = QPixmap(self.original.size())
+        out.fill(Qt.white)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.drawPixmap(0, 0, self.original)
+        sequence = list(self.ops)
+        if self.preview:
+            sequence.append(self.preview)
+        for op in sequence:
+            if op["type"] == "mosaic":
+                # 马赛克必须基于"此前已绘制的内容"取样，先结束 painter 再处理像素
+                painter.end()
+                self._apply_mosaic(out, op)
+                painter.begin(out)
+                painter.setRenderHint(QPainter.Antialiasing)
+            elif op["type"] == "eraser":
+                # 擦除已绘制内容并露出原图，同样需要重启 painter
+                painter.end()
+                out = self._apply_eraser(out, op)
+                painter = QPainter(out)
+                painter.setRenderHint(QPainter.Antialiasing)
+            else:
+                self._draw_op(painter, op)
+        painter.end()
+        return out
+
+    def _apply_eraser(self, out, op):
+        """画笔路径覆盖处恢复为原图，实现"擦除标注露出背景"。"""
+        erased = QPixmap(out.size())
+        erased.fill(Qt.transparent)  # 必须在带 alpha 的画布上擦除，否则 Clear 会变黑
+        p = QPainter(erased)
+        p.drawPixmap(0, 0, out)
+        p.setCompositionMode(QPainter.CompositionMode_Clear)
+        p.setPen(QPen(Qt.white, int(op["radius"] * 2), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        pts = self._stroke_points(op)
+        if len(pts) == 1:
+            p.drawPoint(pts[0])
+        else:
+            p.drawPolyline(pts)
+        p.end()
+        result = QPixmap(self.original)
+        rp = QPainter(result)
+        rp.drawPixmap(0, 0, erased)
+        rp.end()
+        return result
+
+    @staticmethod
+    def _stroke_points(op):
+        return [QPoint(int(x), int(y)) for x, y in op["points"]]
+
+    @staticmethod
+    def _apply_mosaic(pixmap, op):
+        """把矩形区域缩小再放大，形成块状马赛克；block 越大颗粒越粗。"""
+        rect = QRect(QPoint(*op["start"]), QPoint(*op["end"])).normalized()
+        rect = rect.intersected(pixmap.rect())
+        if rect.width() < 2 or rect.height() < 2:
+            return
+        block = max(2, int(op.get("block", 12)))
+        small = pixmap.copy(rect).scaled(
+            max(1, rect.width() // block), max(1, rect.height() // block),
+            Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        mosaic = small.scaled(rect.size(), Qt.IgnoreAspectRatio, Qt.FastTransformation)
+        p = QPainter(pixmap)
+        p.drawPixmap(rect, mosaic)
+        p.end()
+
+    def _draw_op(self, painter, op):
+        if op["type"] == "stamp":
+            sx, sy, sw, sh = op["src"]
+            px, py = op["pos"]
+            tw, th = op.get("size", (sw, sh))
+            piece = self.original.copy(int(sx), int(sy), int(sw), int(sh))
+            if (tw, th) != (sw, sh):
+                piece = piece.scaled(max(1, tw), max(1, th),
+                                     Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+            painter.drawPixmap(int(px), int(py), piece)
+            return
+        if op["type"] == "pen":
+            pts = self._stroke_points(op)
+            painter.setPen(QPen(op["color"], op["width"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setBrush(Qt.NoBrush)
+            if len(pts) == 1:
+                painter.drawPoint(pts[0])
+            else:
+                painter.drawPolyline(pts)
+            return
+        if op["type"] == "text":
+            x, y, w, h = op["rect"]
+            # 提交后只绘制文字本身，不画文本框底色（编辑期的底色由 TextEditor 负责）
+            doc = QTextDocument()
+            doc.setDocumentMargin(2)
+            doc.setHtml(op["html"])
+            doc.setTextWidth(max(20, w - 4))
+            painter.save()
+            painter.translate(x + 2, y + 2)
+            doc.drawContents(painter)
+            painter.restore()
+            return
+
+        color = op["color"]
+        pen = QPen(color, op["width"], Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        s, e = op["start"], op["end"]
+        p1 = QPoint(int(s[0]), int(s[1]))
+        p2 = QPoint(int(e[0]), int(e[1]))
+        if op["type"] in ("line", "arrow"):
+            painter.drawLine(p1, p2)
+            if op["type"] == "arrow":
+                self._draw_arrow_head(painter, p1, p2, op["width"])
+        else:
+            rect = QRect(p1, p2).normalized()
+            if op["type"] == "rect":
+                painter.drawRect(rect)
+            elif op["type"] == "ellipse":
+                painter.drawEllipse(rect)
+
+    @staticmethod
+    def _draw_arrow_head(painter, start, end, width):
+        """在 end 处绘制箭头头部，两条短线沿方向向后张开。"""
+        dx = end.x() - start.x()
+        dy = end.y() - start.y()
+        length = math.hypot(dx, dy)
+        if length < 4:
+            return
+        angle = math.atan2(dy, dx)
+        head_len = min(max(12, width * 4), length * 0.8)
+        spread = 0.42  # 约 24°
+        for sign in (-1, 1):
+            a = angle + math.pi + sign * spread
+            hx = end.x() + head_len * math.cos(a)
+            hy = end.y() + head_len * math.sin(a)
+            painter.drawLine(end, QPoint(int(hx), int(hy)))
+
+    def refresh(self):
+        pix = self.render()
+        overlay = QPainter(pix)
+        if (self.selected_op is not None and self.selected_op["type"] == "text"
+                and self.text_editor is None):
+            overlay.setPen(QPen(QColor("#38BDF8"), 1, Qt.DashLine))
+            overlay.setBrush(Qt.NoBrush)
+            rect = QRect(*self.selected_op["rect"])
+            overlay.drawRect(rect)
+            overlay.setPen(QPen(QColor("#1D4ED8"), 1))
+            for pt in self._handle_points(rect).values():
+                overlay.setBrush(QBrush(QColor("white")))
+                overlay.drawRect(QRect(pt.x() - 5, pt.y() - 5, 10, 10))
+        if self.tool == "stamp":
+            # 正在框选源区域
+            if self.stamp_sampling and not self.stamp_sample_rect.isEmpty():
+                overlay.setPen(QPen(QColor("#38BDF8"), 1, Qt.DashLine))
+                overlay.setBrush(QBrush(QColor(56, 189, 248, 45)))
+                overlay.drawRect(self.stamp_sample_rect)
+            # 待粘贴：内容跟随鼠标，源区域用橙框标出
+            if self.stamp_src is not None and self.stamp_preview_pos is not None:
+                sx, sy, sw, sh = self.stamp_src
+                px, py = self.stamp_preview_pos.x(), self.stamp_preview_pos.y()
+                overlay.setOpacity(0.78)
+                overlay.drawPixmap(px, py, self.original.copy(sx, sy, sw, sh))
+                overlay.setOpacity(1.0)
+                overlay.setPen(QPen(QColor("#38BDF8"), 1, Qt.DashLine))
+                overlay.setBrush(Qt.NoBrush)
+                overlay.drawRect(QRect(px, py, sw, sh))
+                overlay.setPen(QPen(QColor("#F59E0B"), 1, Qt.DotLine))
+                overlay.drawRect(QRect(sx, sy, sw, sh))
+            # 已粘贴的图章块被选中：虚线框 + 四角/四边手柄，可直接拉伸覆盖面积
+            if self.selected_op is not None and self.selected_op["type"] == "stamp":
+                rect = self._stamp_rect(self.selected_op)
+                overlay.setPen(QPen(QColor("#38BDF8"), 1, Qt.DashLine))
+                overlay.setBrush(Qt.NoBrush)
+                overlay.drawRect(rect)
+                overlay.setPen(QPen(QColor("#1D4ED8"), 1))
+                for pt in self._handle_points(rect).values():
+                    overlay.setBrush(QBrush(QColor("white")))
+                    overlay.drawRect(QRect(pt.x() - 5, pt.y() - 5, 10, 10))
+        overlay.end()
+        self.canvas.setPixmap(pix)
+        self.canvas.resize(pix.size())
+
+    @staticmethod
+    def _handle_points(rect):
+        x, y, w, h = rect.x(), rect.y(), rect.width(), rect.height()
+        return {
+            "left": QPoint(x, y + h // 2), "right": QPoint(x + w, y + h // 2),
+            "top": QPoint(x + w // 2, y), "bottom": QPoint(x + w // 2, y + h),
+            "tl": QPoint(x, y), "tr": QPoint(x + w, y),
+            "bl": QPoint(x, y + h), "br": QPoint(x + w, y + h),
+        }
+
+    def _hit_text(self, pos):
+        for op in reversed(self.ops):
+            if op["type"] == "text" and QRect(*op["rect"]).contains(pos):
+                return op
+        return None
+
+    def _hit_handle(self, op, pos):
+        if op is None:
+            return None
+        return hit_resize_handle(QRect(*op["rect"]), pos)
+
+    def _new_html(self):
+        return ('<p style="margin:0;"><span style="font-family:Microsoft YaHei;'
+                'font-size:%dpt;color:%s;"></span></p>' % (self.font_size, self.color.name()))
+
+    def _open_text_editor(self, op):
+        self.commit_text_editor()
+        self.selected_op = op
+        self.text_editor = TextEditor(op, self)
+        self.refresh()
+
+    def commit_text_editor(self):
+        editor = self.text_editor
+        if editor is None:
+            return
+        self.text_editor = None
+        html = editor.toHtml()
+        editor.setParent(None)
+        editor.deleteLater()
+        op = self.selected_op
+        doc = QTextDocument()
+        doc.setHtml(html)
+        if not doc.toPlainText().strip():
+            if op in self.ops:
+                self.ops.remove(op)
+            self.selected_op = None
+            self.refresh()
+            return
+        x, y, cur_w, cur_h = op["rect"]
+        if op.get("manual"):
+            # 用户手动拉伸过：保留手动尺寸，仅夹到画布范围内
+            w = min(cur_w, self.original.width() - x)
+            h = min(cur_h, self.original.height() - y)
+        else:
+            doc.setDocumentMargin(2)
+            doc.setTextWidth(-1)
+            ideal = int(doc.idealWidth()) + 8
+            doc.setTextWidth(max(ideal, self.text_w - 4))
+            w = min(max(self.text_w, ideal), self.original.width() - x)
+            h = min(max(self.text_h, int(doc.size().height()) + 6), self.original.height() - y)
+        op["rect"] = (x, y, max(TEXT_MIN_W, w), max(TEXT_MIN_H, h))
+        op["html"] = html
+        # 提交后取消选中，避免虚线框残留——画面只保留文字本身
+        self.selected_op = None
+        self.refresh()
+
+    def _apply_text_format(self, color=None, size=None):
+        fmt = QTextCharFormat()
+        if color is not None:
+            fmt.setForeground(color)
+        if size is not None:
+            fmt.setFontPointSize(size)
+        if fmt.isEmpty():
+            return
+        if self.text_editor is not None:
+            cursor = self.text_editor.textCursor()
+            if cursor.hasSelection():
+                cursor.mergeCharFormat(fmt)
+                self.text_editor.setTextCursor(cursor)
+            else:
+                self.text_editor.setCurrentCharFormat(fmt)
+            return
+        op = self.selected_op
+        if op is not None and op["type"] == "text":
+            doc = QTextDocument()
+            doc.setHtml(op["html"])
+            cursor = QTextCursor(doc)
+            cursor.select(QTextCursor.Document)
+            cursor.mergeCharFormat(fmt)
+            op["html"] = doc.toHtml()
+            self.refresh()
+
+    def _make_op(self, kind, start, end=None):
+        op = {"type": kind, "start": (start.x(), start.y()),
+              "end": (end.x(), end.y()) if end else (start.x(), start.y()),
+              "color": QColor(self.color), "width": self.pen_width}
+        if kind == "mosaic":
+            op["block"] = max(8, self.pen_width)  # 颗粒随线宽变化，保证打码效果
+        elif kind in ("pen", "eraser"):
+            op["points"] = [(start.x(), start.y())]
+            if kind == "eraser":
+                op["radius"] = max(6, self.pen_width * 2)  # 橡皮半径随线宽变化
+        return op
+
+    def on_press(self, pos, button):
+        if button != Qt.LeftButton:
+            return
+        if self.tool == "stamp":
+            # 先检测已有图章块的手柄（缩放），后粘贴的优先
+            for op in reversed(self.ops):
+                if op["type"] == "stamp":
+                    handle = self._hit_stamp_handle(op, pos)
+                    if handle:
+                        self.selected_op = op
+                        self.stamp_resize_op = op
+                        self.stamp_resize_handle = handle
+                        self.stamp_resize_orig = QRect(self._stamp_rect(op))
+                        self.drag_start = QPoint(pos)
+                        self.pressing = True
+                        self.canvas.setCursor(RESIZE_CURSORS[handle])
+                        self.refresh()
+                        return
+            if self.stamp_src is not None:
+                # 已有取样：命中已有图章块则拖动，否则在点击处粘贴（可连续粘贴）
+                hit = self._hit_stamp(pos)
+                if hit is not None:
+                    self.selected_op = hit
+                    self.stamp_drag_op = hit
+                    self.stamp_drag_orig = hit["pos"]
+                    self.drag_start = QPoint(pos)
+                    self.pressing = True
+                    self.canvas.setCursor(Qt.SizeAllCursor)
+                    self.refresh()
+                    return
+                sx, sy, sw, sh = self.stamp_src
+                op = {"type": "stamp", "src": self.stamp_src,
+                      "pos": (pos.x(), pos.y()), "size": (sw, sh)}
+                self.ops.append(op)
+                self.stamp_preview_pos = QPoint(pos)
+                self.refresh()
+                return
+            # 尚无取样：开始框选源区域
+            self.selected_op = None
+            self.stamp_sampling = True
+            self.stamp_sample_start = QPoint(pos)
+            self.stamp_sample_rect = QRect(pos, pos)
+            self.pressing = True
+            self.refresh()
+            return
+        if self.tool == "text":
+            if self.text_editor is not None:
+                self.commit_text_editor()
+            # 优先检测手柄（手柄可能落在框边界外侧）
+            for op in reversed(self.ops):
+                if op["type"] == "text":
+                    handle = self._hit_handle(op, pos)
+                    if handle:
+                        self._begin_drag(op, pos, handle)
+                        return
+            hit = self._hit_text(pos)
+            if hit is not None:
+                self._begin_drag(hit, pos, "move")
+                return
+            op = {"type": "text", "rect": (pos.x(), pos.y(), self.text_w, self.text_h),
+                  "html": self._new_html()}
+            self.ops.append(op)
+            self._open_text_editor(op)
+            return
+        self.selected_op = None
+        if self.tool == "ocr":
+            # OCR：在图片上拖框选区域，松开后识别（复用矩形预览）
+            self.pressing = True
+            self.preview = self._make_op("rect", pos)
+            return
+        self.pressing = True
+        self.preview = self._make_op(self.tool, pos)
+
+    def _begin_drag(self, op, pos, handle):
+        self.selected_op = op
+        self.drag_handle = handle
+        self.drag_op = op
+        self.drag_start = QPoint(pos)
+        self.drag_rect = QRect(*op["rect"])
+        self.pressing = True
+        self.canvas.setCursor(RESIZE_CURSORS.get(handle, Qt.SizeAllCursor))
+        self.refresh()
+
+    @staticmethod
+    def _stamp_rect(op):
+        px, py = op["pos"]
+        tw, th = op.get("size", (op["src"][2], op["src"][3]))
+        return QRect(px, py, tw, th)
+
+    def _hit_stamp_handle(self, op, pos):
+        """图章手柄命中，容差与其它工具一致（12px）。"""
+        return hit_resize_handle(self._stamp_rect(op), pos)
+
+    def _hit_stamp(self, pos, margin=12):
+        """命中已粘贴的图章块，后粘贴的优先；margin 提升点选灵敏度。"""
+        for op in reversed(self.ops):
+            if op["type"] == "stamp":
+                if self._stamp_rect(op).adjusted(-margin, -margin, margin, margin).contains(pos):
+                    return op
+        return None
+
+    def _reset_stamp(self):
+        self.stamp_src = None
+        self.stamp_sampling = False
+        self.stamp_preview_pos = None
+        self.stamp_drag_op = None
+        self.stamp_drag_orig = None
+        self.stamp_resize_op = None
+        self.stamp_resize_handle = None
+        self.stamp_resize_orig = None
+
+    def on_double_click(self, pos):
+        if self.tool != "text":
+            return
+        hit = self._hit_text(pos)
+        if hit is not None:
+            self._open_text_editor(hit)
+
+    def on_move(self, pos):
+        if self.tool == "stamp":
+            if self.stamp_sampling and self.pressing:
+                self.stamp_sample_rect = QRect(self.stamp_sample_start, pos).normalized()
+                self.refresh()
+                return
+            if self.stamp_resize_op is not None and self.pressing:
+                dx = pos.x() - self.drag_start.x()
+                dy = pos.y() - self.drag_start.y()
+                dst_rect = self.stamp_resize_orig
+                new_rect = resize_rect(dst_rect, self.stamp_resize_handle, dx, dy,
+                                       min_w=8, min_h=8)
+                self.stamp_resize_op["pos"] = (new_rect.x(), new_rect.y())
+                self.stamp_resize_op["size"] = (new_rect.width(), new_rect.height())
+                self.refresh()
+                return
+            if self.stamp_drag_op is not None and self.pressing:
+                dx = pos.x() - self.drag_start.x()
+                dy = pos.y() - self.drag_start.y()
+                ox, oy = self.stamp_drag_orig
+                self.stamp_drag_op["pos"] = (ox + dx, oy + dy)
+                self.refresh()
+                return
+            if self.stamp_src is not None:
+                self.stamp_preview_pos = QPoint(pos)
+                # 悬停手柄显示方向光标，命中块显示移动光标
+                for op in reversed(self.ops):
+                    if op["type"] == "stamp":
+                        h = self._hit_stamp_handle(op, pos)
+                        if h:
+                            self.canvas.setCursor(RESIZE_CURSORS[h])
+                            self.refresh()
+                            return
+                self.canvas.setCursor(Qt.SizeAllCursor if self._hit_stamp(pos) else Qt.CrossCursor)
+                self.refresh()
+                return
+            return
+        if self.tool == "text" and not self.pressing and self.text_editor is None:
+            # 悬停反馈：靠近手柄显示方向光标，靠近文本框显示移动光标
+            hit = None
+            for op in reversed(self.ops):
+                if op["type"] == "text":
+                    handle = self._hit_handle(op, pos)
+                    if handle:
+                        self.canvas.setCursor(RESIZE_CURSORS[handle])
+                        return
+                    if hit is None and QRect(*op["rect"]).contains(pos):
+                        hit = op
+            self.canvas.setCursor(Qt.SizeAllCursor if hit else Qt.IBeamCursor)
+            return
+        if self.tool == "text" and self.drag_op is not None and self.pressing:
+            dx = pos.x() - self.drag_start.x()
+            dy = pos.y() - self.drag_start.y()
+            r = QRect(self.drag_rect)
+            handle = self.drag_handle
+            if handle == "move":
+                r.translate(dx, dy)
+            else:
+                r = resize_rect(r, handle, dx, dy)
+            r = r.intersected(QRect(0, 0, self.original.width(), self.original.height()))
+            if r.width() >= TEXT_MIN_W and r.height() >= TEXT_MIN_H:
+                self.drag_op["rect"] = (r.x(), r.y(), r.width(), r.height())
+            self.refresh()
+            return
+        if self.pressing and self.preview:
+            if self.preview["type"] in ("pen", "eraser"):
+                pts = self.preview["points"]
+                if not pts or (abs(pts[-1][0] - pos.x()) + abs(pts[-1][1] - pos.y())) >= 1:
+                    pts.append((pos.x(), pos.y()))
+            else:
+                self.preview["end"] = (pos.x(), pos.y())
+            self.refresh()
+
+    def on_release(self, pos, button):
+        if self.tool == "stamp":
+            if self.stamp_sampling:
+                self.stamp_sampling = False
+                self.pressing = False
+                rect = self.stamp_sample_rect.intersected(
+                    QRect(0, 0, self.original.width(), self.original.height()))
+                if rect.width() >= 4 and rect.height() >= 4:
+                    self.stamp_src = (rect.x(), rect.y(), rect.width(), rect.height())
+                    self.stamp_preview_pos = QPoint(pos)
+                self.stamp_sample_rect = QRect()
+                self.canvas.setCursor(Qt.CrossCursor)
+                self.refresh()
+                return
+            if self.stamp_resize_op is not None:
+                self.stamp_resize_op = None
+                self.stamp_resize_handle = None
+                self.stamp_resize_orig = None
+                self.selected_op = None
+                self.pressing = False
+                self.canvas.setCursor(Qt.CrossCursor)
+                self.refresh()
+                return
+            if self.stamp_drag_op is not None:
+                self.stamp_drag_op = None
+                self.selected_op = None
+                self.pressing = False
+                self.canvas.setCursor(Qt.CrossCursor)
+                self.refresh()
+                return
+            return
+        if self.tool == "text" and self.drag_op is not None:
+            self.drag_op = None
+            self.drag_handle = None
+            self.pressing = False
+            self.canvas.setCursor(Qt.IBeamCursor)
+            return
+        if not self.pressing or button != Qt.LeftButton:
+            return
+        self.pressing = False
+        self.preview["end"] = (pos.x(), pos.y())
+        if self.tool == "ocr":
+            # 裁出框选区域做 OCR，不写入标注操作
+            sx, sy = self.preview["start"]
+            ex, ey = self.preview["end"]
+            rect = QRect(QPoint(sx, sy), QPoint(ex, ey)).normalized().intersected(
+                QRect(0, 0, self.original.width(), self.original.height()))
+            self.preview = None
+            self.refresh()
+            if rect.width() >= 4 and rect.height() >= 4 and not self.ocr_busy:
+                self._start_ocr(self.render().copy(rect))
+            return
+        self.ops.append(self.preview)
+        self.preview = None
+        self.refresh()
+
+    def undo(self):
+        if self.text_editor is not None:
+            self.text_editor.undo()
+            return
+        if self.ops:
+            self.ops.pop()
+            self.selected_op = None
+            self.refresh()
+
+    def copy(self):
+        self.commit_text_editor()
+        QApplication.clipboard().setPixmap(self.render())
+        self.status_label.setText("已复制到剪贴板")
+
+    def save(self):
+        self.commit_text_editor()
+        folder = screenshot_dir()
+        default = os.path.join(folder, "截图_%s.png" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+        path, _ = QFileDialog.getSaveFileName(self, "保存截图", default,
+                                              "PNG 图片 (*.png);;JPG 图片 (*.jpg);;BMP 图片 (*.bmp)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".png"
+        if self.render().save(path):
+            self.status_label.setText("已保存：" + path)
+        else:
+            QMessageBox.warning(self, "保存失败", "无法写入文件：" + path)
+
+    def run_ocr(self):
+        """切换到 OCR 工具：在图片上拖框选择区域，松开即识别。"""
+        self._set_tool("ocr")
+
+    def _start_ocr(self, pixmap):
+        """对框选出的区域调用系统 OCR（主线程，先刷新提示再识别）。"""
+        self.ocr_busy = True
+        self.status_label.setText("OCR 识别中…")
+        QApplication.processEvents()
+
+        def _do():
+            try:
+                lines, error = recognize_pixmap(pixmap)
+                self._on_ocr_done(lines, error)
+            except Exception as exc:
+                # 任何意外都不能让 busy 标志卡住，否则后续识别全部失效
+                self.ocr_busy = False
+                self.status_label.setText("OCR 异常：" + str(exc))
+                QMessageBox.warning(self, "OCR 异常", str(exc))
+
+        QTimer.singleShot(0, _do)
+
+    def _on_ocr_done(self, lines, error):
+        self.ocr_busy = False
+        if error:
+            # “未识别到文字”是常见情况（框选区域无文字），只提示不弹窗，避免打断连续识别
+            self.status_label.setText(error)
+            if not error.startswith("未识别到文字"):
+                QMessageBox.warning(self, "OCR 识别失败", error)
+            return
+        self.status_label.setText("OCR 识别完成，共 %d 行" % len(lines))
+        OCRResultDialog(lines, self).exec_()
+
+    def keyPressEvent(self, event):
+        mods = event.modifiers()
+        key = event.key()
+        if key == Qt.Key_Escape:
+            if self.tool == "stamp" and (self.stamp_src is not None or self.stamp_sampling):
+                self._reset_stamp()
+                self.refresh()
+                return
+            if self.text_editor is not None:
+                self.commit_text_editor()
+            else:
+                self.close()
+        elif mods & Qt.ControlModifier and key == Qt.Key_Z:
+            self.undo()
+        elif mods & Qt.ControlModifier and key == Qt.Key_S:
+            self.save()
+        elif mods & Qt.ControlModifier and key == Qt.Key_C:
+            self.copy()
+        elif mods & Qt.ControlModifier and mods & Qt.ShiftModifier and key == Qt.Key_O:
+            self.run_ocr()
+        elif key == Qt.Key_1:
+            self._set_tool("text")
+        elif key == Qt.Key_2:
+            self._set_tool("line")
+        elif key == Qt.Key_3:
+            self._set_tool("rect")
+        elif key == Qt.Key_4:
+            self._set_tool("ellipse")
+        elif key == Qt.Key_5:
+            self._set_tool("arrow")
+        elif key == Qt.Key_6:
+            self._set_tool("mosaic")
+        elif key == Qt.Key_7:
+            self._set_tool("stamp")
+        elif key == Qt.Key_8:
+            self._set_tool("pen")
+        elif key == Qt.Key_9:
+            self._set_tool("eraser")
+        elif key == Qt.Key_0:
+            self._set_tool("ocr")
+        else:
+            super().keyPressEvent(event)
+
+    def _set_tool(self, key):
+        self.commit_text_editor()
+        self.selected_op = None
+        self._reset_stamp()
+        self.tool = key
+        for btn in self.group.buttons():
+            btn.setChecked(btn.property("tool") == key)
+        self.canvas.setCursor(Qt.IBeamCursor if key == "text" else Qt.CrossCursor)
+        self.status_label.setText(TOOL_HINTS[key] + "  |  " + SHORTCUTS)
+        # 记住本次工具，下次打开标注窗口直接进入该工具
+        s = QSettings(settings_file(), QSettings.IniFormat)
+        s.setValue("editor/last_tool", key)
+        s.sync()
+
+    def closeEvent(self, event):
+        self.commit_text_editor()
+        super().closeEvent(event)
+
+
+# ---------------------------------------------------------------- 主程序
+def screenshot_dir():
+    folder = os.path.join(QStandardPaths.writableLocation(QStandardPaths.PicturesLocation), APP_NAME)
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+class TrayApp(QObject):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.icon = make_app_icon()
+        app.setWindowIcon(self.icon)
+
+        self.overlay = None
+        self.editor = None
+        self.capture_mode = "editor"
+        self.hotkey_label = None
+        self.clip_label = ""
+        self.f1_ok = False
+        self.worker = None
+        self.thread = None
+
+        self.tray = QSystemTrayIcon(self.icon, app)
+        self.tray.setToolTip(APP_NAME + "  |  初始化中...")
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.setContextMenu(self._build_menu())
+        # 双击运行时静默开启开机自启（不弹窗、不提示）
+        self._ensure_autostart()
+        self.autostart.setChecked(self._is_autostart())
+        self.tray.show()
+
+        if sys.platform == "win32":
+            self.worker = HotKeyWorker()
+            self.thread = QThread(self)
+            self.worker.moveToThread(self.thread)
+            self.thread.started.connect(self.worker.run)
+            self.worker.triggered.connect(lambda: self.start_capture("editor"))
+            self.worker.editor_triggered.connect(lambda: self.start_capture("editor"))
+            self.worker.clipboard_triggered.connect(lambda: self.start_capture("clipboard"))
+            self.worker.status.connect(self._on_hotkey_status)
+            self.thread.start()
+
+    def _on_hotkey_status(self, states):
+        self.hotkey_label = states.get("editor") or None
+        self.clip_label = states.get("clip", "")
+        self.f1_ok = states.get("f1", False)
+        editor_key = self.hotkey_label or "托盘"
+        clip_text = self.clip_label or "未生效（请到快捷键设置更换）"
+        self.tray.setToolTip(
+            "%s  |  截图编辑: %s / F1%s  |  截图到剪贴板: %s"
+            % (APP_NAME, editor_key, "" if self.f1_ok else "(占用)", clip_text)
+        )
+        self.act_capture.setText("截图进编辑  " + editor_key)
+        self.act_f1.setText("截图进编辑  F1" + ("" if self.f1_ok else "（被占用）"))
+        self.act_clip.setText("截图到剪贴板  " + clip_text)
+
+    def _build_menu(self):
+        menu = QMenu()
+        self.act_capture = QAction("截图进编辑", menu)
+        self.act_capture.triggered.connect(lambda: self.start_capture("editor"))
+        menu.addAction(self.act_capture)
+        self.act_f1 = QAction("截图进编辑  F1", menu)
+        self.act_f1.triggered.connect(lambda: self.start_capture("editor"))
+        menu.addAction(self.act_f1)
+        self.act_clip = QAction("截图到剪贴板", menu)
+        self.act_clip.triggered.connect(lambda: self.start_capture("clipboard"))
+        menu.addAction(self.act_clip)
+        self.act_settings = QAction("快捷键设置...", menu)
+        self.act_settings.triggered.connect(self._open_settings)
+        menu.addAction(self.act_settings)
+        act_folder = QAction("打开截图文件夹", menu)
+        act_folder.triggered.connect(self._open_folder)
+        menu.addAction(act_folder)
+        self.autostart = QAction("开机自动启动", menu)
+        self.autostart.setCheckable(True)
+        self.autostart.setChecked(self._is_autostart())
+        self.autostart.triggered.connect(self._toggle_autostart)
+        menu.addAction(self.autostart)
+        menu.addSeparator()
+        act_about = QAction("关于", menu)
+        act_about.triggered.connect(self._about)
+        menu.addAction(act_about)
+        act_quit = QAction("退出", menu)
+        act_quit.triggered.connect(self.quit)
+        menu.addAction(act_quit)
+        return menu
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.start_capture()
+        elif reason == QSystemTrayIcon.Trigger:
+            self.tray.contextMenu().popup(QCursor.pos())
+
+    def start_capture(self, mode="editor"):
+        if self.overlay is not None:
+            return
+        self.capture_mode = mode
+        if self.editor is not None:
+            self.editor.close()
+            self.editor = None
+        self.overlay = CaptureOverlay()
+        self.overlay.captured.connect(self._on_captured)
+        self.overlay.closed.connect(self._on_overlay_closed)
+        self.overlay.show()
+        self.overlay.raise_()
+        self.overlay.activateWindow()
+
+    def _on_overlay_closed(self):
+        self.overlay = None
+
+    def _on_captured(self, pixmap):
+        self._on_overlay_closed()
+        if self.capture_mode == "clipboard":
+            QApplication.clipboard().setPixmap(pixmap)
+            return
+        self.editor = EditorWindow(pixmap, self.icon)
+        self.editor.show()
+        self.editor.raise_()
+        self.editor.activateWindow()
+
+    def _open_settings(self):
+        mods, vk = load_clip_hotkey()
+        dlg = HotkeySettingsDialog(mods, vk)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        new_mods, new_vk = dlg.result_mods(), dlg.result_vk()
+        save_clip_hotkey(new_mods, new_vk)
+        if self.worker is not None:
+            ctypes.windll.user32.PostMessageW(self.worker.hwnd, WM_APP_REBIND,
+                                              int(new_mods), int(new_vk))
+
+    def _open_folder(self):
+        folder = screenshot_dir()
+        try:
+            os.startfile(folder)
+        except Exception:
+            QMessageBox.information(None, APP_NAME, folder)
+
+    @staticmethod
+    def _run_key():
+        if getattr(sys, "frozen", False):
+            return '"%s"' % sys.executable
+        return '"%s" "%s"' % (sys.executable, os.path.abspath(sys.argv[0]))
+
+    @staticmethod
+    def _autostart_value():
+        """返回注册表 Run 键中 QuickSnap 的启动命令，未设置返回 None。"""
+        if sys.platform != "win32":
+            return None
+        import winreg
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                 r"Software\Microsoft\Windows\CurrentVersion\Run")
+            value, _ = winreg.QueryValueEx(key, APP_NAME)
+            winreg.CloseKey(key)
+            return value
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_autostart():
+        return TrayApp._autostart_value() is not None
+
+    def _set_autostart(self, enabled):
+        """写入/删除开机自启项。"""
+        if sys.platform != "win32":
+            return
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                             r"Software\Microsoft\Windows\CurrentVersion\Run",
+                             0, winreg.KEY_SET_VALUE)
+        if enabled:
+            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, self._run_key())
+        else:
+            try:
+                winreg.DeleteValue(key, APP_NAME)
+            except FileNotFoundError:
+                pass
+        winreg.CloseKey(key)
+
+    def _ensure_autostart(self):
+        """双击运行时静默开启自启：仅打包版生效，用户主动关闭后不再强行开启。
+
+        同时纠正旧路径（exe 移动/重新打包后），全程无弹窗、无提示。
+        """
+        if sys.platform != "win32" or not getattr(sys, "frozen", False):
+            return
+        s = QSettings(settings_file(), QSettings.IniFormat)
+        if s.value("autostart/disabled_by_user", False, type=bool):
+            return
+        desired = self._run_key()
+        if self._autostart_value() != desired:
+            try:
+                self._set_autostart(True)
+            except Exception:
+                pass
+
+    def _toggle_autostart(self, checked):
+        if sys.platform != "win32":
+            return
+        self._set_autostart(checked)
+        # 记住用户主动选择，避免下次双击运行又强行开启
+        s = QSettings(settings_file(), QSettings.IniFormat)
+        s.setValue("autostart/disabled_by_user", not checked)
+        s.sync()
+
+    def _about(self):
+        QMessageBox.information(
+            None, "关于 " + APP_NAME,
+            "QuickSnap 轻量截图工具\n\n"
+            "截图进编辑：%s / F1%s\n"
+            "截图到剪贴板：%s（可在托盘菜单「快捷键设置」中修改）\n"
+            "默认已静默开启开机自启，可在托盘菜单关闭。\n"
+            "标注窗口支持文字、直线、箭头、矩形、椭圆。\n"
+            "关闭窗口后程序静默驻留右下角托盘，右键退出才是真正退出。"
+            % (self.hotkey_label or "托盘图标",
+               "" if self.f1_ok else "（被占用）", self.clip_label or "未生效")
+        )
+
+    def quit(self):
+        if self.worker is not None:
+            try:
+                self.worker.stop()
+                self.thread.quit()
+                self.thread.wait(2000)
+            except Exception:
+                pass
+        self.tray.hide()
+        self.app.quit()
+
+
+def main():
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    tray_app = TrayApp(app)
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
