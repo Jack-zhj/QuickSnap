@@ -1,5 +1,7 @@
 # QuickSnap 轻量截图工具
 
+> GitHub 仓库：https://github.com/Jack-zhj/QuickSnap
+
 单文件 exe，运行后常驻右下角系统托盘（无主窗口，最小化/关闭均不退出程序）。标注窗口采用两行紧凑工具栏 + 卡片式布局，状态栏会随当前工具显示操作提示。
 
 ## 运行
