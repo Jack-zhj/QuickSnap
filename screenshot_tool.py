@@ -356,13 +356,43 @@ class HotKeyWorker(QObject):
 # 用 gc.collect() 强制回收（会与 Qt 消息循环争用导致崩溃/空结果）。
 
 
+_OCR_CN_RE = __import__("re").compile(r"[\u4e00-\u9fff]")
+_OCR_VALID_RE = __import__("re").compile(r"[\u4e00-\u9fffA-Za-z0-9]")
+
+
 def _tidy_ocr_text(text):
-    """系统 OCR 会在中文字符间插入空格，这里按规则清理。"""
+    """系统 OCR 会在中文字符间插入空格，并可能产生噪声碎片。这里按规则清理。"""
     import re
     text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", text)
     text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z0-9])", "", text)
     text = re.sub(r"(?<=[A-Za-z0-9])\s+(?=[\u4e00-\u9fff])", "", text)
+    # 合并多余空白（保留英文单词间的单空格）
+    text = re.sub(r"\s{2,}", " ", text)
+    # 去除行首/行尾的孤立标点噪声
+    text = text.strip(" \t·•.,;:、，。；：")
     return text.strip()
+
+
+def _score_ocr_lines(lines):
+    """对一组识别结果评分，用于多策略择优。越高越好，-1 表示无有效内容。"""
+    if not lines:
+        return -1.0
+    joined = "".join(lines)
+    if not _OCR_VALID_RE.search(joined):
+        return -1.0
+    cn = len(_OCR_CN_RE.findall(joined))
+    valid = len(_OCR_VALID_RE.findall(joined))
+    total = len(joined)
+    noise = total - valid
+    # 有效字符越多越好；中文加权；噪声（非有效字符）惩罚
+    score = valid + cn * 0.6 - noise * 0.4
+    # 行数适中（结构化内容）适度加分
+    if 1 <= len(lines) <= 40:
+        score += min(len(lines), 8) * 0.3
+    # 过短的单行（疑似噪声碎片）惩罚
+    if len(lines) == 1 and valid < 3:
+        score -= 5
+    return score
 
 
 def qimage_to_bgra_bytes(img):
@@ -434,31 +464,55 @@ def _ocr_upscale(pixmap, scale, pad):
     return img
 
 
+def _ocr_to_grayscale(pixmap):
+    """转灰度图像。对低对比度背景上的浅色文字有时能提升识别率。"""
+    img = pixmap.toImage().convertToFormat(QImage.Format_Grayscale8)
+    return QPixmap.fromImage(img.convertToFormat(QImage.Format_ARGB32))
+
+
 def recognize_pixmap(pixmap):
     """调用系统 OCR 识别图片，返回 (行文本列表, 错误信息)。
 
-    Windows.Media.Ocr 对文字像素高度敏感：框选小区域时经常返回空结果。
-    这里先试原图，若没有识别到文字，则用多种放大倍数 + 白边重试，
-    大幅提升小区域识别成功率。所有异步都在主线程事件循环完成。
+    Windows.Media.Ocr 对文字像素高度敏感，且单次识别可能漏字/错字。
+    这里对多个候选策略（原图 / 放大 / 灰度增强）分别识别，对结果评分，
+    选信息最全（有效字符最多、中文占比高、噪声少）的那个返回，而非
+    "原图命中即返回"。这能显著提升识别准确度。
     """
     if pixmap is None or pixmap.isNull():
         return [], "图片为空，无法识别"
 
     last_error = ""
-    # 候选策略：(放大倍数, 白边像素)。原图优先，命中即返回。
-    strategies = [(1, 0), (2, 8), (4, 12), (3, 0), (2, 0)]
+    best_lines, best_score = [], -1.0
+    # 候选策略：(放大倍数, 白边像素, 是否灰度增强)。原图优先，择优而非命中即返回。
+    strategies = [
+        (1, 0, False),   # 原图
+        (2, 8, False),   # 放大 2x + 白边（小区域主战场）
+        (3, 0, False),   # 放大 3x
+        (4, 12, False),  # 放大 4x + 白边（极小区域兜底）
+        (2, 0, True),    # 灰度增强 + 放大 2x（低对比度文字）
+    ]
     seen = set()
-    for scale, pad in strategies:
-        key = (scale, pad)
+    for scale, pad, gray in strategies:
+        key = (scale, pad, gray)
         if key in seen:
             continue
         seen.add(key)
         candidate = _ocr_upscale(pixmap, scale, pad)
+        if gray:
+            candidate = _ocr_to_grayscale(candidate)
         lines, error = _ocr_once(candidate)
         if lines:
-            return lines, ""
+            score = _score_ocr_lines(lines)
+            if score > best_score:
+                best_lines, best_score = lines, score
+            # 结果已足够好（有效字符多），提前结束，避免无谓多次识别拖慢响应
+            if best_score >= 20:
+                break
         if error:
             last_error = error
+
+    if best_lines:
+        return best_lines, ""
     if last_error:
         return [], "识别失败：" + last_error
     # 所有策略都没识别出文字：多半是框选区域本身没有文字
@@ -858,33 +912,35 @@ class EditorWindow(QMainWindow):
     STYLE_SHEET = """
         QMainWindow { background: #EEF2F7; }
         QWidget#toolbar {
-            background: #FFFFFF;
-            border: 1px solid #D8E1EC;
+            background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                        stop:0 #FFB066, stop:0.5 #F97316, stop:1 #EA580C);
+            border: 1px solid #C2410C;
             border-radius: 8px;
             margin: 6px 8px 2px 8px;
         }
         QPushButton {
-            background: #F4F7FB; color: #334155;
-            border: 1px solid #D3DEEB; border-radius: 6px;
+            background: #FFFFFF; color: #7C2D12;
+            border: 1px solid #FED7AA; border-radius: 6px;
             padding: 5px 10px; font-size: 12px;
         }
-        QPushButton:hover { background: #E6F0FF; border-color: #93C5FD; }
-        QPushButton:pressed { background: #D6E6FF; }
+        QPushButton:hover { background: #FFF7ED; border-color: #FB923C; color: #9A3412; }
+        QPushButton:pressed { background: #FFEDD5; }
         QPushButton:checked {
-            background: #2563EB; color: #FFFFFF; border-color: #1D4ED8;
+            background: #7C2D12; color: #FFFFFF; border-color: #5C1A0A;
         }
+        QPushButton:checked:hover { background: #9A3412; }
         QPushButton#colorBtn {
-            background: #FFFFFF; border: 1px solid #D3DEEB;
+            background: #FFFFFF; border: 1px solid #FED7AA;
             padding: 2px; min-width: 30px;
         }
-        QLabel { color: #475569; font-size: 12px; }
-        QLabel#section { color: #64748B; font-size: 11px; font-weight: bold; padding: 0 2px; }
+        QLabel { color: #FFFFFF; font-size: 12px; }
+        QLabel#section { color: #FFEDD5; font-size: 11px; font-weight: bold; padding: 0 2px; }
         QSpinBox {
-            background: #FFFFFF; border: 1px solid #D3DEEB; border-radius: 5px;
-            padding: 3px 6px; color: #1E293B; min-width: 46px;
+            background: #FFFFFF; border: 1px solid #FED7AA; border-radius: 5px;
+            padding: 3px 6px; color: #7C2D12; min-width: 46px;
         }
-        QSpinBox:focus { border-color: #60A5FA; }
-        QFrame[frameShape="4"] { color: #D8E1EC; }  /* VLine 分隔 */
+        QSpinBox:focus { border-color: #FB923C; }
+        QFrame[frameShape="4"] { color: rgba(255,255,255,0.45); }  /* VLine 分隔 */
         QScrollArea { background: #E4EAF2; border: none; }
         QWidget#canvasWrap { background: #E4EAF2; }
         QLabel#hint {
