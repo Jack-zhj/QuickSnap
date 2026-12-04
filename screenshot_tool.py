@@ -53,6 +53,10 @@ HOTKEY_CANDIDATES = [
 DEFAULT_CLIP_MODS = MOD_ALT
 DEFAULT_CLIP_VK = 0x41  # A
 
+DEFAULT_LONG_MODS = MOD_CONTROL | MOD_ALT
+DEFAULT_LONG_VK = 0x4C  # L
+
+
 # 长截图专用热键（按优先级尝试）
 LONG_HOTKEY_ID = 30
 LONG_HOTKEY_CANDIDATES = [
@@ -85,7 +89,7 @@ TOOL_HINTS = {
     "eraser": "橡皮擦：按住左键擦除标注露出原图，线宽越大橡皮越粗",
     "ocr": "OCR 识别：在图片上拖框选中文字区域，松开即离线识别（0 或 Ctrl+Shift+O 切换）",
 }
-SHORTCUTS = "1文字 2直线 3矩形 4椭圆 5箭头 6马赛克 7图章 8画笔 9橡皮 0OCR · Ctrl+Z撤销 Ctrl+S保存 Ctrl+C复制"
+SHORTCUTS = "1文字 2直线 3矩形 4椭圆 5箭头 6马赛克 7图章 8画笔 9橡皮 0OCR · Ctrl+Z撤销 Ctrl+S保存 Ctrl+C只复制 Ctrl+Shift+C复制并关闭"
 
 
 def hit_resize_handle(rect, pos, radius=HANDLE_HIT):
@@ -158,6 +162,19 @@ def save_clip_hotkey(mods, vk):
     s = QSettings(settings_file(), QSettings.IniFormat)
     s.setValue("clip/mods", int(mods))
     s.setValue("clip/vk", int(vk))
+    s.sync()
+
+
+def load_long_hotkey():
+    s = QSettings(settings_file(), QSettings.IniFormat)
+    return (s.value("long/mods", DEFAULT_LONG_MODS, type=int),
+            s.value("long/vk", DEFAULT_LONG_VK, type=int))
+
+
+def save_long_hotkey(mods, vk):
+    s = QSettings(settings_file(), QSettings.IniFormat)
+    s.setValue("long/mods", int(mods))
+    s.setValue("long/vk", int(vk))
     s.sync()
 
 
@@ -557,6 +574,7 @@ WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
                              wintypes.WPARAM, wintypes.LPARAM)
 WM_APP_QUIT = 0x8001
 WM_APP_REBIND = 0x8002
+WM_APP_REBIND_LONG = 0x8003
 ERROR_CLASS_ALREADY_EXISTS = 1410
 
 
@@ -616,6 +634,8 @@ class HotKeyWorker(QObject):
             self.user32.PostQuitMessage(0)
         elif msg == WM_APP_REBIND:
             self._do_rebind(int(wparam), int(lparam))
+        elif msg == WM_APP_REBIND_LONG:
+            self._do_rebind_long(int(wparam), int(lparam))
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def run(self):
@@ -649,12 +669,17 @@ class HotKeyWorker(QObject):
             if u.RegisterHotKey(self.hwnd, ALT_CLIP_BASE, mods, vk):
                 self.registered_ids.append(ALT_CLIP_BASE)
                 states["clip"] = hotkey_text(mods, vk)
-            # 长截图热键
-            for text, lmods, lvk in LONG_HOTKEY_CANDIDATES:
-                if u.RegisterHotKey(self.hwnd, LONG_HOTKEY_ID, lmods, lvk):
-                    self.registered_ids.append(LONG_HOTKEY_ID)
-                    states["long"] = text
-                    break
+            # 长截图热键：优先用户自定义，失败则依次尝试默认候选
+            lmods, lvk = load_long_hotkey()
+            if lmods and lvk and u.RegisterHotKey(self.hwnd, LONG_HOTKEY_ID, lmods, lvk):
+                self.registered_ids.append(LONG_HOTKEY_ID)
+                states["long"] = hotkey_text(lmods, lvk)
+            else:
+                for text, cmods, cvk in LONG_HOTKEY_CANDIDATES:
+                    if u.RegisterHotKey(self.hwnd, LONG_HOTKEY_ID, cmods, cvk):
+                        self.registered_ids.append(LONG_HOTKEY_ID)
+                        states["long"] = text
+                        break
             self.status.emit(dict(states))
             msg = MSG()
             while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -676,6 +701,21 @@ class HotKeyWorker(QObject):
             self.registered_ids.append(ALT_CLIP_BASE)
             label = hotkey_text(mods, vk)
         self.states["clip"] = label
+        self.status.emit(dict(self.states))
+
+    def _do_rebind_long(self, mods, vk):
+        """在工作线程内注销并重注册长截图热键。"""
+        if not self.hwnd:
+            return
+        u = self.user32
+        if LONG_HOTKEY_ID in self.registered_ids:
+            u.UnregisterHotKey(self.hwnd, LONG_HOTKEY_ID)
+            self.registered_ids.remove(LONG_HOTKEY_ID)
+        label = ""
+        if mods and vk and u.RegisterHotKey(self.hwnd, LONG_HOTKEY_ID, mods, vk):
+            self.registered_ids.append(LONG_HOTKEY_ID)
+            label = hotkey_text(mods, vk)
+        self.states["long"] = label
         self.status.emit(dict(self.states))
 
     def stop(self):
@@ -921,69 +961,150 @@ class OCRResultDialog(QDialog):
 
 
 # ---------------------------------------------------------------- 快捷键设置
-class HotkeySettingsDialog(QDialog):
-    def __init__(self, mods, vk, parent=None):
+class HotkeyRow(QWidget):
+    """一行热键设置：修饰键勾选 + 字母键下拉 + 实时预览。"""
+
+    def __init__(self, title, mods, vk, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("快捷键设置 - " + APP_NAME)
-        layout = QVBoxLayout(self)
+        box = QVBoxLayout(self)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(7)
+
+        head = QHBoxLayout()
+        name = QLabel(title)
+        name.setStyleSheet("color:#1E293B; font-size:13px; font-weight:600;")
+        head.addWidget(name)
+        head.addStretch(1)
+        self.preview = QLabel()
+        self.preview.setStyleSheet(
+            "color:#FFFFFF; background:#15803D; border-radius:4px;"
+            "padding:3px 10px; font-size:12px; font-weight:600;")
+        head.addWidget(self.preview)
+        box.addLayout(head)
 
         row = QHBoxLayout()
         self.cb_ctrl = QCheckBox("Ctrl")
         self.cb_alt = QCheckBox("Alt")
         self.cb_shift = QCheckBox("Shift")
         for cb in (self.cb_ctrl, self.cb_alt, self.cb_shift):
-            cb.stateChanged.connect(self._update_preview)
             row.addWidget(cb)
+        row.addSpacing(8)
         row.addWidget(QLabel("字母键"))
         self.key_combo = QComboBox()
         self.key_combo.addItems([chr(c) for c in range(0x41, 0x5B)])
-        self.key_combo.currentIndexChanged.connect(self._update_preview)
         row.addWidget(self.key_combo)
         row.addStretch(1)
-        layout.addLayout(row)
-
-        self.preview = QLabel()
-        layout.addWidget(self.preview)
-        hint = QLabel("保存后仅此组合用于「截图到剪贴板」；截图进编辑仍用 F1 或 Ctrl+Alt+A。")
-        hint.setStyleSheet("color:#64748B;")
-        layout.addWidget(hint)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        box.addLayout(row)
 
         self.cb_ctrl.setChecked(bool(mods & MOD_CONTROL))
         self.cb_alt.setChecked(bool(mods & MOD_ALT))
         self.cb_shift.setChecked(bool(mods & MOD_SHIFT))
         self.key_combo.setCurrentIndex(vk - 0x41 if 0x41 <= vk <= 0x5A else 0)
+        for cb in (self.cb_ctrl, self.cb_alt, self.cb_shift):
+            cb.stateChanged.connect(self._update_preview)
+        self.key_combo.currentIndexChanged.connect(self._update_preview)
         self._update_preview()
-        self.resize(420, 120)
 
-    def result_mods(self):
-        mods = 0
+    def mods(self):
+        m = 0
         if self.cb_ctrl.isChecked():
-            mods |= MOD_CONTROL
+            m |= MOD_CONTROL
         if self.cb_alt.isChecked():
-            mods |= MOD_ALT
+            m |= MOD_ALT
         if self.cb_shift.isChecked():
-            mods |= MOD_SHIFT
-        return mods
+            m |= MOD_SHIFT
+        return m
 
-    def result_vk(self):
+    def vk(self):
         return 0x41 + self.key_combo.currentIndex()
 
     def _update_preview(self):
-        self.preview.setText("当前设置：<b>%s</b>" % hotkey_text(self.result_mods(), self.result_vk()))
+        self.preview.setText(hotkey_text(self.mods(), self.vk()))
+
+
+class HotkeySettingsDialog(QDialog):
+    """同时设置「长截图」与「截图到剪贴板」两个热键。"""
+
+    def __init__(self, clip_mods, clip_vk, long_mods, long_vk, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("快捷键设置 - " + APP_NAME)
+        if parent is not None and not parent.windowIcon().isNull():
+            self.setWindowIcon(parent.windowIcon())
+        self.setStyleSheet("""
+            QDialog { background: #F7FAF8; }
+            QLabel { color: #475569; font-size: 12px; }
+            QCheckBox { color: #334155; font-size: 12px; }
+            QComboBox {
+                background: #FFFFFF; border: 1px solid #BBF7D0; border-radius: 5px;
+                padding: 3px 8px; color: #166534; min-width: 56px;
+            }
+            QComboBox:focus { border-color: #4ADE80; }
+            QFrame[frameShape="4"] { color: #D7E9DC; }
+        """)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        self.long_row = HotkeyRow("长截图（滚动拼接）", long_mods, long_vk)
+        self.clip_row = HotkeyRow("截图到剪贴板", clip_mods, clip_vk)
+        layout.addWidget(self.long_row)
+        layout.addWidget(self._hline())
+        layout.addWidget(self.clip_row)
+
+        hint = QLabel("截图进编辑固定为 F1 / Ctrl+Alt+A，无需设置。"
+                      "两个热键不能相同；若被其它软件占用，保存后会自动失效并提示。")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#64748B; font-size:11px;")
+        layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(460, 240)
+
+    def _hline(self):
+        line = QFrame()
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Plain)
+        return line
+
+    def long_mods(self):
+        return self.long_row.mods()
+
+    def long_vk(self):
+        return self.long_row.vk()
+
+    def clip_mods(self):
+        return self.clip_row.mods()
+
+    def clip_vk(self):
+        return self.clip_row.vk()
 
     def _accept(self):
-        mods, vk = self.result_mods(), self.result_vk()
-        if mods == 0:
-            QMessageBox.warning(self, "快捷键设置", "请至少选择一个修饰键（Ctrl / Alt / Shift）。")
-            return
-        if any(mods == m and vk == v for _, m, v in HOTKEY_CANDIDATES):
-            QMessageBox.warning(self, "快捷键设置", "该组合与截图进编辑热键冲突，请换一个。")
-            return
+        rows = [("长截图", self.long_row), ("截图到剪贴板", self.clip_row)]
+        seen = {}
+        for name, row in rows:
+            mods, vk = row.mods(), row.vk()
+            if mods == 0:
+                QMessageBox.warning(self, "快捷键设置",
+                                    "「%s」请至少选择一个修饰键（Ctrl / Alt / Shift）。" % name)
+                return
+            if any(mods == m and vk == v for _, m, v in HOTKEY_CANDIDATES):
+                QMessageBox.warning(
+                    self, "快捷键设置",
+                    "「%s」%s 与截图进编辑热键冲突，请换一个。"
+                    % (name, hotkey_text(mods, vk)))
+                return
+            key = (mods, vk)
+            if key in seen:
+                QMessageBox.warning(self, "快捷键设置",
+                                    "「%s」与「%s」不能使用同一个组合。" % (name, seen[key]))
+                return
+            seen[key] = name
         self.accept()
 
 
@@ -1381,10 +1502,14 @@ class EditorWindow(QMainWindow):
         undo_btn.setToolTip("撤销 Ctrl+Z")
         undo_btn.clicked.connect(self.undo)
         row2.addWidget(undo_btn)
-        copy_btn = QPushButton("复制")
-        copy_btn.setToolTip("复制到剪贴板 Ctrl+C")
-        copy_btn.clicked.connect(self.copy)
+        copy_btn = QPushButton("只复制截图")
+        copy_btn.setToolTip("复制到剪贴板，窗口保持打开  Ctrl+C")
+        copy_btn.clicked.connect(lambda: self.copy(False))
         row2.addWidget(copy_btn)
+        copy_close_btn = QPushButton("复制并关闭")
+        copy_close_btn.setToolTip("复制到剪贴板并自动关闭窗口  Ctrl+Shift+C")
+        copy_close_btn.clicked.connect(lambda: self.copy(True))
+        row2.addWidget(copy_close_btn)
         save_btn = QPushButton("保存")
         save_btn.setToolTip("保存图片 Ctrl+S")
         save_btn.clicked.connect(self.save)
@@ -1995,10 +2120,15 @@ class EditorWindow(QMainWindow):
             self.selected_op = None
             self.refresh()
 
-    def copy(self):
+    def copy(self, close_after=False):
+        """复制到剪贴板；close_after=True 时复制完成后自动关闭窗口。"""
         self.commit_text_editor()
         QApplication.clipboard().setPixmap(self.render())
-        self.status_label.setText("已复制到剪贴板")
+        if close_after:
+            self.status_label.setText("已复制到剪贴板，窗口关闭")
+            QTimer.singleShot(0, self.close)
+        else:
+            self.status_label.setText("已复制到剪贴板（窗口保持打开）")
 
     def save(self):
         self.commit_text_editor()
@@ -2064,8 +2194,10 @@ class EditorWindow(QMainWindow):
             self.undo()
         elif mods & Qt.ControlModifier and key == Qt.Key_S:
             self.save()
+        elif mods & Qt.ControlModifier and mods & Qt.ShiftModifier and key == Qt.Key_C:
+            self.copy(True)   # 复制并关闭
         elif mods & Qt.ControlModifier and key == Qt.Key_C:
-            self.copy()
+            self.copy(False)  # 只复制，窗口不关闭
         elif mods & Qt.ControlModifier and mods & Qt.ShiftModifier and key == Qt.Key_O:
             self.run_ocr()
         elif key == Qt.Key_1:
@@ -2349,15 +2481,19 @@ class TrayApp(QObject):
         QMessageBox.warning(None, "长截图失败", msg)
 
     def _open_settings(self):
-        mods, vk = load_clip_hotkey()
-        dlg = HotkeySettingsDialog(mods, vk)
+        cmods, cvk = load_clip_hotkey()
+        lmods, lvk = load_long_hotkey()
+        dlg = HotkeySettingsDialog(cmods, cvk, lmods, lvk)
         if dlg.exec_() != QDialog.Accepted:
             return
-        new_mods, new_vk = dlg.result_mods(), dlg.result_vk()
-        save_clip_hotkey(new_mods, new_vk)
+        nc_mods, nc_vk = dlg.clip_mods(), dlg.clip_vk()
+        nl_mods, nl_vk = dlg.long_mods(), dlg.long_vk()
+        save_clip_hotkey(nc_mods, nc_vk)
+        save_long_hotkey(nl_mods, nl_vk)
         if self.worker is not None:
-            ctypes.windll.user32.PostMessageW(self.worker.hwnd, WM_APP_REBIND,
-                                              int(new_mods), int(new_vk))
+            u = ctypes.windll.user32
+            u.PostMessageW(self.worker.hwnd, WM_APP_REBIND, int(nc_mods), int(nc_vk))
+            u.PostMessageW(self.worker.hwnd, WM_APP_REBIND_LONG, int(nl_mods), int(nl_vk))
 
     def _open_folder(self):
         folder = screenshot_dir()
