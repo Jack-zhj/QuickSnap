@@ -8,11 +8,11 @@ QuickSnap - 轻量截图工具
 - OCR：工具栏 OCR 工具，在截图上框选区域，调用 Windows 系统 OCR 离线识别（零模型、轻量）
 """
 
+import bisect
 import ctypes
 import math
 import os
 import sys
-import time
 from ctypes import wintypes
 from datetime import datetime
 
@@ -251,16 +251,35 @@ def grab_screens():
 
 
 # ---------------------------------------------------------------- 长截图（滚动拼接）
-WHEEL_DELTA = 120
-MOUSEEVENTF_WHEEL = 0x0800
+def grab_region(rect):
+    """抓取虚拟桌面坐标下的一块区域。
 
-
-def _scroll_at(x, y, delta):
-    """在屏幕坐标 (x, y) 处发送鼠标滚轮事件。delta 为负表示向下滚动。"""
-    user32 = ctypes.windll.user32
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.03)
-    user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(delta), 0)
+    直接抓该矩形（不是先全屏拼接再裁剪），在 130ms 级的连续采集下开销小得多；
+    跨屏或抓取异常时回退到全屏拼图裁剪，保证结果尺寸与 rect 一致。
+    """
+    if rect is None or rect.width() <= 0 or rect.height() <= 0:
+        return QPixmap()
+    center = rect.center()
+    for s in QGuiApplication.screens():
+        g = s.geometry()
+        if not g.contains(center):
+            continue
+        pm = s.grabWindow(0, rect.x() - g.x(), rect.y() - g.y(),
+                          rect.width(), rect.height())
+        if pm.isNull():
+            break
+        ratio = pm.devicePixelRatio()
+        if ratio and abs(ratio - 1.0) > 0.001:
+            pm = pm.scaled(int(round(pm.width() / ratio)),
+                           int(round(pm.height() / ratio)),
+                           Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        if pm.width() == rect.width() and pm.height() == rect.height():
+            return pm
+        break
+    full, _ = grab_screens()
+    if full.isNull():
+        return QPixmap()
+    return full.copy(rect)
 
 
 def _rgb32_bytes(img):
@@ -274,63 +293,146 @@ def _rgb32_bytes(img):
     return bytes(ptr), w, h
 
 
-def _match_overlap(prev, cur, max_ov):
-    """在上一帧底部与当前帧顶部之间找最佳重叠高度（单位：原图像素）。
+def _row_bands(img, bands=16):
+    """把每行压成若干横向分带的平均灰度，作为该行的特征向量（原始分辨率）。
 
-    用缩小后的图逐行比较平均绝对差，返回差异最小的重叠高度 r。
-    r 表示 prev 底部 r 行与 cur 顶部 r 行内容相同（拼接时应跳过，避免重复）。
-    匹配过差时返回 0（视为无重叠）。
+    返回 (sigs, inks)：
+      sigs[y] —— 第 y 行各横向分带的平均灰度；
+      inks[y] —— 该行的横向对比度，用来判断这一行"有没有内容"。
+    用"行特征"而不是逐像素比：既能抵抗截图渲染的细微抖动，又保留文字行、
+    色块、边框等垂直纹理差异。原始分辨率计算，重叠高度即精确像素数。
     """
-    if prev.width() != cur.width() or prev.height() < 2 or cur.height() < 2:
+    data, w, h = _rgb32_bytes(img)
+    if not data or w < bands or h < 2:
+        return None, None
+    row = w * 4
+    step = max(1, w // bands) * 4
+    sigs, inks = [], []
+    for y in range(h):
+        base = y * row
+        vals = []
+        for k in range(bands):
+            start = base + 1 + k * step          # +1：取 G 通道
+            end = min(base + row, start + step)
+            seg = data[start:end:4]
+            vals.append(sum(seg) // len(seg) if seg else 0)
+        sigs.append(vals)
+        inks.append(max(vals) - min(vals))
+    return sigs, inks
+
+
+# 行内对比度低于此值视为空白行：空白行两侧都"一样"，不提供有效证据
+INK_MIN = 6
+
+
+def _match_overlap(prev, cur, max_ov, hint=0):
+    """在上一帧底部与当前帧顶部之间找最佳重叠高度（单位：像素）。
+
+    返回 r：prev 底部 r 行与 cur 顶部 r 行内容相同，拼接时应跳过这 r 行。
+    只统计"有内容且确实变动过"的行（文字、色块、边框），空白行和固定不动的
+    区域（窗口标题栏、工具栏、水印）不参与打分——否则会让任意偏移都显得
+    "匹配"，把真实内容当成重复裁掉。匹配几乎等价时（重复排版会造成这种
+    歧义）优先选最接近上次滚动量（hint）的候选，贴合人手滚动的连续性。
+    找不到可信重叠（快速跳转 / 整屏留白）时返回 0，由调用方兜底。
+    """
+    if prev.size() != cur.size() or prev.height() < 8 or prev.width() < 24:
         return 0
-    max_ov = int(min(max_ov, prev.height(), cur.height()))
-    if max_ov <= 0:
+    h = prev.height()
+    max_ov = int(min(max_ov, h - 1))
+    r_min = int(min(24, max_ov))     # 重叠不足 24 行时结果不可信
+    if max_ov < r_min + 1:
         return 0
-    # 缩小以降低比较开销（同时平滑滚动渲染的细微差异）
-    sw = max(8, min(240, prev.width()))
-    sh = max(2, int(prev.height() * sw / prev.width()))
-    scale_y = sh / float(prev.height())
-    pa = prev.toImage().scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    ca = cur.toImage().scaled(sw, sh, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-    pb, pw, ph = _rgb32_bytes(pa)
-    cb, cw, ch = _rgb32_bytes(ca)
-    if not pb or not cb or pw != cw:
+
+    sp, ip = _row_bands(prev.toImage())
+    sc, ic = _row_bands(cur.toImage())
+    if not sp or not sc or len(sp) != len(sc):
         return 0
-    ov_small = int(max_ov * scale_y)
-    if ov_small < 1:
-        return 0
-    row = pw * 4
-    best_r, best_mad = 0, None
-    for r in range(ov_small, 0, -1):
-        total, cnt = 0.0, 0
-        samples = min(6, r)
-        for s in range(samples):
-            y = int(r * (s + 0.5) / samples)
-            if y >= r or (ph - r + y) >= ph:
-                continue
-            off_p = (ph - r + y) * row
-            off_c = y * row
-            seg_p = pb[off_p:off_p + row]
-            seg_c = cb[off_c:off_c + row]
-            d = 0
-            for i in range(1, row, 4):  # 取 G 通道
-                d += abs(seg_p[i] - seg_c[i])
-            total += d / pw
-            cnt += 1
-        if not cnt:
+    bands = len(sp[0])
+
+    # 只拿"有内容且确实变动过"的行当采样点：
+    #  · 有内容：空白行两侧都长得一样，不能作为证据；
+    #  · 变动过：选区里固定不动的部分（窗口标题栏、工具栏、水印、静止光标）
+    #    在原位始终相同，一旦参与比对就会把匹配带偏，必须排除。
+    # 另外等距采样会和文字行间距共振、偶尔整批落进空白，所以按内容行挑选。
+    info = []
+    for y in range(h):
+        if ic[y] < INK_MIN:
             continue
-        mad = total / cnt
-        if best_mad is None or mad < best_mad:
-            best_mad, best_r = mad, r
-        if mad < 1.0:
-            break  # 已几乎完全匹配，无需继续缩小范围
-    if best_mad is None or best_mad > 12.0:
-        return 0  # 匹配过差：无重叠（滚动量过大或内容突变）
-    return int(round(best_r / scale_y)) if scale_y else 0
+        a, b = sp[y], sc[y]
+        d = 0
+        for k in range(bands):
+            d += abs(a[k] - b[k])
+        if d / float(bands) > 1.2:
+            info.append(y)
+    if len(info) < 5:
+        # 几乎整屏都没变动（极小的滚动量）：退回"有内容"的判断
+        info = [y for y in range(h) if ic[y] >= INK_MIN]
+    if len(info) < 3:
+        return 0
+
+    scored = []
+    for r in range(r_min, max_ov + 1):
+        cut = bisect.bisect_left(info, r)
+        if cut < 3:
+            continue                          # 重叠区里的有效行太少，不可信
+        samples = min(12, cut)
+        total, used = 0.0, 0
+        for s in range(samples):
+            y = info[min(int((s + 0.5) * cut / samples), cut - 1)]
+            pa = h - r + y
+            if ip[pa] < INK_MIN:
+                continue                      # 对侧同位置是空白：不构成证据
+            a, b = sp[pa], sc[y]
+            d = 0
+            for k in range(bands):
+                d += abs(a[k] - b[k])
+            total += d / float(bands)
+            used += 1
+        if used < 3:
+            continue
+        scored.append((total / used, r))
+    if not scored:
+        return 0
+
+    scored.sort()
+    best_mad = scored[0][0]
+    if best_mad > 8.0:
+        return 0
+    if best_mad > 1.5:
+        # 弱匹配：必须和"远离该峰的其他候选"拉开明显差距才可信，
+        # 否则多半是重复排版的误命中（宁可当作无重叠，也不乱裁内容）
+        runner = None
+        for mad, r in scored[1:]:
+            if abs(r - scored[0][1]) > 30:
+                runner = mad
+                break
+        if runner is None or runner < best_mad * 2.0 + 2.0:
+            return 0
+
+    # 重复排版（表格、代码）常出现多个几乎等价的候选：这时用上次的滚动量
+    # 做连续性判定，避免每隔几屏错位拼接一次。
+    best_r = scored[0][1]
+    limit = best_mad + 0.2
+    close = [(mad, r) for mad, r in scored if mad <= limit]
+    if hint and len(close) > 1:
+        close.sort(key=lambda mr: (abs((h - mr[1]) - hint), mr[0]))
+        best_r = close[0][1]
+    return best_r
+
+
+def _blank_ratio(pixmap):
+    """估算图片中"空白行"的占比，用来判断这一帧是不是整屏留白。"""
+    if pixmap is None or pixmap.isNull():
+        return 1.0
+    sigs, inks = _row_bands(pixmap.toImage())
+    if not inks:
+        return 1.0
+    blank = sum(1 for v in inks if v < INK_MIN)
+    return blank / float(len(inks))
 
 
 def _frames_identical(a, b):
-    """判断两帧是否几乎完全相同（画面静止 = 已滚动到底，无法再继续）。"""
+    """判断两帧是否几乎完全相同（画面静止：用户停顿或已到底）。"""
     if a is None or b is None or a.size() != b.size():
         return False
     sw = max(8, min(240, a.width()))
@@ -354,10 +456,11 @@ def _frames_identical(a, b):
 
 
 class LongCapture(QObject):
-    """滚动长截图：自动向下滚动并逐帧抓取，重叠检测后拼接成长图。
+    """手动滚动长截图：用户自己滚动目标窗口，程序定时抓帧并自动拼接。
 
-    流程：抓首帧 → 滚动 → 抓帧 → 与上一帧做重叠匹配 → 追加新增部分，
-    直到连续两帧无新增内容（滚动到底）或达到最大帧数。
+    与"由程序自动发滚轮"的模式不同，采集期间不控制目标窗口，只按固定间隔抓取
+    取景区域，检测相邻两帧的重叠部分后把新增内容追加到长图。因此滚动快慢、
+    停顿、回看、连续翻很多页都由用户掌握，更适合截文档、聊天记录、长网页。
     """
 
     finished = pyqtSignal(QPixmap)
@@ -365,134 +468,167 @@ class LongCapture(QObject):
     cancelled = pyqtSignal()
     progress = pyqtSignal(int)
 
-    MAX_FRAMES = 50
-    FRAME_INTERVAL = 220   # 每帧间隔（毫秒），留出滚动渲染时间
-    START_DELAY = 450      # 首帧前等待，确保框选浮层已消失
+    INTERVAL = 130           # 抓帧间隔（毫秒）
+    START_DELAY = 320        # 首帧前等待，确保取景浮层完全消失
+    MAX_PIXELS = 90_000_000  # 长图总像素上限（约 360MB RGB32），避免内存爆掉
 
     def __init__(self, rect):
         super().__init__()
-        self.rect = rect  # 屏幕坐标的抓取区域
+        self.rect = QRect(rect)  # 屏幕坐标的取景区域
+        self.parts = []          # 已拼片段，按顺序；结束时才合成，避免反复整体拷贝
+        self.total_h = 0
         self.frames = 0
-        self.result = None
         self.prev = None
-        self.no_new = 0
+        self.last_new = 0        # 上一次确认的滚动量，留白帧兜底用
+        self.last_scroll = 0     # 最近一次确认的滚动量，用于消除重复排版的歧义
         self.stopped = False
-        self.occluder = None  # 可能落在抓取区域内的控件（悬浮控制条），抓帧前临时隐藏
+        self.truncated = False   # 是否因达到像素上限而提前结束
+        self.occluder = None     # 可能落在取景区域内的控件（悬浮控制条），抓帧前临时隐藏
         self.timer = QTimer(self)
-        self.timer.setSingleShot(True)
+        self.timer.setInterval(self.INTERVAL)
         self.timer.timeout.connect(self._step)
 
     def set_occluder(self, widget):
         self.occluder = widget
 
     def start(self):
-        self.timer.start(self.START_DELAY)
+        QTimer.singleShot(self.START_DELAY, self._first)
 
     def stop(self):
-        """用户点「停止」：立刻用已拼接内容结束。"""
+        """用户点「停止」：结束采集，把已拼接内容合成一张长图返回。"""
         if self.stopped:
             return
         self.stopped = True
         self.timer.stop()
-        if self.result is None or self.result.isNull():
-            # 首帧还没抓到就点了停止：直接抓当前画面作为单帧，避免用户看到"什么都没发生"
-            cur = self._grab()
-            if cur.isNull():
-                self.cancelled.emit()
-            else:
-                self.finished.emit(cur)
+        pix = self.compose()
+        if pix.isNull():
+            self.cancelled.emit()
         else:
-            self.finished.emit(self.result)
+            self.finished.emit(pix)
 
     def cancel(self):
-        """用户点「取消」：丢弃已拼接内容。"""
+        """用户点「取消」：丢弃已采集内容。"""
         if self.stopped:
             return
         self.stopped = True
         self.timer.stop()
+        self.parts = []
         self.cancelled.emit()
+
+    def compose(self):
+        """把已采集的片段按顺序合成为一张长图。"""
+        if not self.parts:
+            # 一帧都没采到（例如刚开启就点停止）：直接抓当前画面兜底
+            return self._grab()
+        w = self.parts[0].width()
+        h = sum(p.height() for p in self.parts)
+        if h <= 0 or w <= 0:
+            return QPixmap()
+        out = QPixmap(w, h)
+        out.fill(Qt.white)
+        p = QPainter(out)
+        y = 0
+        for part in self.parts:
+            p.drawPixmap(0, y, part)
+            y += part.height()
+        p.end()
+        return out
 
     def _grab(self):
         occ = self.occluder
         restore = False
-        # 控制条若与抓取区域相交，会把自己拍进长图，抓帧瞬间先隐藏
+        # 控制条若与取景区域相交，会把自己拍进长图，抓帧瞬间先隐藏
         if occ is not None and occ.isVisible() and occ.geometry().intersects(self.rect):
             occ.hide()
             QApplication.processEvents()
             restore = True
-        full, _ = grab_screens()
+        pm = grab_region(self.rect)
         if restore:
             occ.show()
-        if full.isNull():
-            return QPixmap()
-        return full.copy(self.rect)
+        # 高 DPI 下抓取结果可能相差 1 像素：统一尺寸，否则重叠匹配会失效
+        if not pm.isNull() and pm.size() != self.rect.size():
+            pm = pm.scaled(self.rect.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        return pm
 
-    def _step(self):
+    def _first(self):
         if self.stopped:
             return
         cur = self._grab()
         if cur.isNull():
-            self.failed.emit("抓取屏幕失败")
+            self.failed.emit("抓取屏幕失败，请确认取景区域可见")
             return
-        if self.result is None:
-            self.result = cur
+        self.parts.append(cur)
+        self.total_h = cur.height()
+        self.prev = cur
+        self.frames = 1
+        self.progress.emit(self.total_h)
+        self.timer.start()
+
+    def _step(self):
+        """定时抓一帧，与上一帧比对后把新增内容追加到长图。"""
+        if self.stopped:
+            return
+        cur = self._grab()
+        if cur.isNull() or cur.height() < 2:
+            return  # 偶发抓取失败：跳过这一帧，不中断采集
+        if self.prev is not None and _frames_identical(self.prev, cur):
+            return  # 画面没变（用户在停顿或没在滚动），继续等待
+        if self.prev is None:
+            self.parts.append(cur)
+            self.total_h = cur.height()
             self.prev = cur
-            self.frames = 1
-            self._scroll()
-            self.timer.start(self.FRAME_INTERVAL)
+            self.progress.emit(self.total_h)
             return
-        # 画面未变化：已滚动到底（或目标区域不可滚动），直接结束
-        if _frames_identical(self.prev, cur):
-            self.finished.emit(self.result)
-            return
+
         max_ov = int(cur.height() * 0.95)
-        r = _match_overlap(self.prev, cur, max_ov)
-        new_h = cur.height() - r
-        if new_h <= 1:
-            # 无新增内容：已滚动到底
-            self.no_new += 1
-            if self.no_new >= 2:
-                self.finished.emit(self.result)
-                return
+        down = _match_overlap(self.prev, cur, max_ov, self.last_scroll)
+        if down > 0:
+            new_h = cur.height() - down
+            if new_h > 3:      # 小于 3 像素视为渲染噪声（光标闪烁等），不追加
+                self.last_new = new_h
+                self.last_scroll = new_h
+                self._append(cur.copy(QRect(0, down, cur.width(), new_h)))
+        elif _match_overlap(cur, self.prev, max_ov) > 0:
+            pass  # 用户向上翻阅（回看）：本次忽略，不追加
+        elif _blank_ratio(cur) > 0.9:
+            # 整屏基本是留白、无法判断滚动量：沿用上次的滚动距离，避免空白反复堆叠
+            guess = self.last_new if 4 <= self.last_new < cur.height() - 24 else cur.height() // 3
+            self._append(cur.copy(QRect(0, cur.height() - guess, cur.width(), guess)))
         else:
-            self.no_new = 0
-            self._append(cur.copy(QRect(0, r, cur.width(), new_h)))
-            self.progress.emit(self.result.height())
+            # 滚动跨度过大（快速拖动滚动条）或页面整体切换：整帧追加，宁可重复也不丢内容
+            self._append(cur)
         self.prev = cur
         self.frames += 1
-        if self.frames >= self.MAX_FRAMES:
-            self.finished.emit(self.result)
-            return
-        self._scroll()
-        self.timer.start(self.FRAME_INTERVAL)
+
+    def _max_height(self):
+        w = max(1, self.rect.width())
+        return max(2000, min(60000, self.MAX_PIXELS // w))
 
     def _append(self, part):
-        new = QPixmap(self.result.width(), self.result.height() + part.height())
-        new.fill(Qt.white)
-        p = QPainter(new)
-        p.drawPixmap(0, 0, self.result)
-        p.drawPixmap(0, self.result.height(), part)
-        p.end()
-        self.result = new
-
-    def _scroll(self):
-        h = self.rect.height()
-        notch = max(1, int(round(h * 0.5 / 100.0)))  # 每帧滚动约半屏，保留重叠供匹配
-        c = self.rect.center()
-        _scroll_at(c.x(), c.y(), -WHEEL_DELTA * notch)
+        if part.isNull() or part.height() <= 0:
+            return
+        if self.total_h + part.height() > self._max_height():
+            # 达到长图上限：停止采集并把已有内容交付，避免内存被撑爆
+            self.truncated = True
+            self.stop()
+            return
+        self.parts.append(part)
+        self.total_h += part.height()
+        self.progress.emit(self.total_h)
 
 
 class LongCaptureBar(QWidget):
-    """长截图悬浮控制条（常驻最上层）：实时进度 + 停止并保存 / 停止并编辑 / 取消。
+    """长截图悬浮控制条（手动滚动模式）：实时进度 + 停止并编辑 / 直接保存 / 取消。
 
-    位置会自动避开框选区域，避免被拍进长图；实在避不开时由 LongCapture 抓帧瞬间隐藏。
+    位置自动停靠在取景区域外侧，避免被拍进长图；实在避不开时由 LongCapture
+    在抓帧瞬间临时隐藏。
     """
 
-    save_requested = pyqtSignal()
-    edit_requested = pyqtSignal()
+    stop_edit_requested = pyqtSignal()
+    stop_save_requested = pyqtSignal()
     cancel_requested = pyqtSignal()
 
-    BAR_H = 58
+    BAR_H = 66
 
     def __init__(self):
         super().__init__(None)
@@ -501,32 +637,44 @@ class LongCaptureBar(QWidget):
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 12, 14, 12)
-        lay.setSpacing(9)
+        lay.setContentsMargins(18, 10, 14, 10)
+        lay.setSpacing(10)
 
-        self.status = QLabel("正在准备抓取…")
-        self.status.setStyleSheet("color:#EAF7EE; font-size:12px; font-weight:600; background:transparent;")
-        lay.addWidget(self.status)
-        lay.addSpacing(8)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        self.status = QLabel("已拼接 0 像素")
+        self.status.setStyleSheet(
+            "color:#EAF7EE; font-size:13px; font-weight:700; background:transparent;")
+        self.hint = QLabel("缓慢滚动目标窗口（滚轮 / 拖动滚动条），完成后点「停止并编辑」")
+        self.hint.setStyleSheet(
+            "color:rgba(234,247,238,0.72); font-size:11px; background:transparent;")
+        col.addWidget(self.status)
+        col.addWidget(self.hint)
+        lay.addLayout(col)
+        lay.addSpacing(14)
 
-        self.btn_save = self._mk_button("停止并保存", "#16A34A", "#15803D")
-        self.btn_save.clicked.connect(self.save_requested.emit)
+        self.btn_stop = self._mk_button("停止并编辑", "#16A34A", "#15803D")
+        self.btn_stop.clicked.connect(self.stop_edit_requested.emit)
+        lay.addWidget(self.btn_stop)
+
+        self.btn_save = self._mk_button("直接保存", "#475569", "#334155")
+        self.btn_save.clicked.connect(self.stop_save_requested.emit)
         lay.addWidget(self.btn_save)
 
-        self.btn_edit = self._mk_button("停止并编辑", "#475569", "#334155")
-        self.btn_edit.clicked.connect(self.edit_requested.emit)
-        lay.addWidget(self.btn_edit)
-
-        self.btn_cancel = self._mk_button("取消", "transparent", "rgba(255,255,255,0.10)", border=True)
+        self.btn_cancel = self._mk_button("取消", "transparent", "rgba(255,255,255,0.10)",
+                                          border=True)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
         lay.addWidget(self.btn_cancel)
 
         self.setFixedHeight(self.BAR_H)
         # 用最长进度文案占位量出宽度，避免运行中文字被截断
-        self.status.setText("已拼接 999999 像素 · 第 50 屏")
+        self.status.setText("已拼接 999999 像素")
         self.adjustSize()
-        self.setFixedWidth(self.sizeHint().width())
-        self.status.setText("正在准备抓取…")
+        self.setFixedWidth(self.sizeHint().width() + 10)
+        self.status.setText("正在准备采集…")
+
+    def set_progress(self, height):
+        self.status.setText("已拼接 %d 像素" % int(height))
 
     def _mk_button(self, text, bg, hover, border=False):
         b = QPushButton(text)
@@ -549,7 +697,7 @@ class LongCaptureBar(QWidget):
         p.end()
 
     def move_beside(self, rect):
-        """停靠在框选区域外侧（右→左→下→上），返回是否与抓取区域相交。"""
+        """停靠在取景区域外侧（右→左→下→上），返回是否与取景区域相交。"""
         virt = QRect()
         for s in QGuiApplication.screens():
             virt = virt.united(s.geometry())
@@ -559,6 +707,8 @@ class LongCaptureBar(QWidget):
             (rect.left() - gap - w, rect.top()),
             (rect.left(), rect.bottom() + gap + 1),
             (rect.left(), rect.top() - gap - h),
+            (rect.right() - w, rect.bottom() + gap + 1),
+            (rect.right() - w, rect.top() - gap - h),
         ]
         for x, y in spots:
             if virt.contains(QRect(x, y, w, h)):
@@ -566,6 +716,213 @@ class LongCaptureBar(QWidget):
                 return False
         self.move(virt.left() + gap, virt.top() + gap)
         return self.geometry().intersects(rect)
+
+
+class LongSelectOverlay(QWidget):
+    """长截图取景窗口（全屏模式）。
+
+    冻结当前桌面并整体压暗，用户拖出取景矩形后，右下弹出操作面板，
+    点「开启长截图」才真正开始采集；这样用户可以先确认取景范围，
+    避免像旧版一样一松手就直接开滚。
+    """
+
+    confirmed = pyqtSignal(QRect)  # 取景区域（屏幕坐标）
+    closed = pyqtSignal()
+
+    MIN_W = 60
+    MIN_H = 60
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setCursor(Qt.CrossCursor)
+        self.setMouseTracking(True)
+
+        self.fullpix, self.desktop_rect = grab_screens()
+        self.setGeometry(self.desktop_rect)
+        self.start = QPoint()
+        self.end = QPoint()
+        self.dragging = False
+        self.done = False
+        self.sel = QRect()
+        self._build_panel()
+
+    # ---------- 操作面板 ----------
+    def _build_panel(self):
+        self.panel = QFrame(self)
+        self.panel.setObjectName("longPanel")
+        self.panel.setStyleSheet(
+            "QFrame#longPanel{background:rgba(22,30,26,244);"
+            "border:1px solid rgba(110,231,165,0.45);border-radius:12px;}")
+        lay = QVBoxLayout(self.panel)
+        lay.setContentsMargins(16, 12, 16, 12)
+        lay.setSpacing(6)
+
+        self.info = QLabel("取景区域")
+        self.info.setStyleSheet(
+            "color:#EAF7EE;font-size:13px;font-weight:700;background:transparent;")
+        lay.addWidget(self.info)
+
+        tip = QLabel("宽度 = 长图宽度，高度 = 每屏可见高度")
+        tip.setStyleSheet("color:rgba(234,247,238,0.66);font-size:11px;background:transparent;")
+        lay.addWidget(tip)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addStretch(1)
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.setFixedHeight(32)
+        self.btn_cancel.setMinimumWidth(70)
+        self.btn_cancel.setStyleSheet(
+            "QPushButton{background:transparent;color:#EAF7EE;"
+            "border:1px solid rgba(255,255,255,0.35);border-radius:6px;"
+            "padding:0 10px;font-size:12px;}"
+            "QPushButton:hover{background:rgba(255,255,255,0.10);}")
+        self.btn_cancel.clicked.connect(self.cancel)
+        row.addWidget(self.btn_cancel)
+
+        self.btn_start = QPushButton("开启长截图")
+        self.btn_start.setCursor(Qt.PointingHandCursor)
+        self.btn_start.setFixedHeight(32)
+        self.btn_start.setMinimumWidth(112)
+        self.btn_start.setDefault(True)
+        self.btn_start.setStyleSheet(
+            "QPushButton{background:#16A34A;color:#FFFFFF;border:none;border-radius:6px;"
+            "padding:0 10px;font-size:12px;font-weight:700;}"
+            "QPushButton:hover{background:#15803D;}"
+            "QPushButton:disabled{background:#3F5B4A;color:#9DB3A6;}")
+        self.btn_start.clicked.connect(self._confirm)
+        row.addWidget(self.btn_start)
+        lay.addLayout(row)
+
+        self.panel.hide()
+
+    def _place_panel(self):
+        self.panel.adjustSize()
+        if self.panel.width() < 430:
+            self.panel.setFixedWidth(430)
+        w, h = self.panel.width(), self.panel.height()
+        sel = self.sel
+        gap = 10
+        spots = [
+            (sel.right() + gap + 1, sel.bottom() - h),
+            (sel.left() - gap - w, sel.bottom() - h),
+            (sel.left(), sel.bottom() + gap + 1),
+            (sel.left(), sel.top() - gap - h),
+            (sel.right() - w, sel.bottom() + gap + 1),
+            (sel.right() - w, sel.top() - gap - h),
+        ]
+        screen = QRect(0, 0, self.width(), self.height())
+        for x, y in spots:
+            if screen.contains(QRect(x, y, w, h)):
+                self.panel.move(x, y)
+                return
+        self.panel.move(max(8, sel.right() - w - 8), max(8, sel.top() + 8))
+
+    # ---------- 绘制 ----------
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.drawPixmap(0, 0, self.fullpix)
+        if self.sel.isEmpty():
+            p.fillRect(self.rect(), QColor(0, 0, 0, 120))
+            p.setPen(QColor(255, 255, 255))
+            font = QFont("Microsoft YaHei", 15)
+            font.setBold(True)
+            p.setFont(font)
+            p.drawText(self.rect().adjusted(0, -40, 0, -40), Qt.AlignCenter,
+                       "拖动鼠标选择长截图取景区域\n宽度 = 长图宽度    高度 = 每屏可见高度")
+            p.setFont(QFont("Microsoft YaHei", 11))
+            p.setPen(QColor(200, 245, 215))
+            p.drawText(self.rect().adjusted(0, 40, 0, 40), Qt.AlignCenter,
+                       "Esc 取消    可反复拖动重新框选")
+        else:
+            region = QRegion(self.rect()).subtracted(QRegion(self.sel))
+            p.setClipRegion(region)
+            p.fillRect(self.rect(), QColor(0, 0, 0, 120))
+            p.setClipping(False)
+            p.setPen(QPen(QColor("#22C55E"), 2))
+            p.drawRect(self.sel.adjusted(0, 0, -1, -1))
+            # 四角加粗标记，突出取景范围
+            p.setPen(QPen(QColor("#86EFAC"), 4))
+            L = 18
+            for (cx, cy, dx, dy) in ((self.sel.left(), self.sel.top(), 1, 1),
+                                     (self.sel.right(), self.sel.top(), -1, 1),
+                                     (self.sel.left(), self.sel.bottom(), 1, -1),
+                                     (self.sel.right(), self.sel.bottom(), -1, -1)):
+                p.drawLine(cx, cy, cx + dx * L, cy)
+                p.drawLine(cx, cy, cx, cy + dy * L)
+            # 尺寸标签
+            label = "%d × %d" % (self.sel.width(), self.sel.height())
+            p.setFont(QFont("Microsoft YaHei", 10))
+            tw = p.fontMetrics().width(label) + 14
+            ty = self.sel.top() - 24
+            if ty < 2:
+                ty = self.sel.top() + 4
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(22, 30, 26, 230))
+            p.drawRoundedRect(self.sel.left(), ty, tw, 20, 4, 4)
+            p.setPen(QColor("#86EFAC"))
+            p.drawText(QRect(self.sel.left(), ty, tw, 20), Qt.AlignCenter, label)
+        p.end()
+
+    # ---------- 鼠标 / 键盘 ----------
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.cancel()
+            return
+        if event.button() == Qt.LeftButton:
+            self.dragging = True
+            self.start = event.pos()
+            self.end = event.pos()
+            self.sel = QRect()
+            self.panel.hide()
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.dragging:
+            self.end = event.pos()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.LeftButton or not self.dragging:
+            return
+        self.dragging = False
+        self.end = event.pos()
+        sel = QRect(self.start, self.end).normalized()
+        # 限制在窗口范围内（多屏虚拟桌面）
+        sel = sel.intersected(QRect(0, 0, self.width(), self.height()))
+        if sel.width() >= self.MIN_W and sel.height() >= self.MIN_H:
+            self.sel = sel
+            self.info.setText("取景区域：%d × %d 像素" % (sel.width(), sel.height()))
+            self._place_panel()
+            self.panel.show()
+            self.panel.raise_()
+        else:
+            self.sel = QRect()
+            self.panel.hide()
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.cancel()
+        elif event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._confirm()
+
+    def _confirm(self):
+        if self.sel.isEmpty() or self.done:
+            return
+        self.done = True
+        self.panel.hide()
+        self.confirmed.emit(self.sel.translated(self.desktop_rect.topLeft()))
+        self.hide()
+
+    def cancel(self):
+        if self.done:
+            return
+        self.done = True
+        self.closed.emit()
+        self.close()
 
 
 # ---------------------------------------------------------------- 全局热键
@@ -1112,15 +1469,13 @@ class HotkeySettingsDialog(QDialog):
 class CaptureOverlay(QWidget):
     captured = pyqtSignal(QPixmap)
     closed = pyqtSignal()
-    regionSelected = pyqtSignal(QRect)  # 长截图：框选区域（屏幕坐标）
 
-    def __init__(self, hint=None, long_mode=False):
+    def __init__(self, hint=None):
         super().__init__(None)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
 
-        self.long_mode = long_mode
         self.hint = hint or "拖动鼠标框选区域   |   Esc 取消"
         self.fullpix, self.desktop_rect = grab_screens()
         self.setGeometry(self.desktop_rect)
@@ -1180,15 +1535,6 @@ class CaptureOverlay(QWidget):
             return
         self.end = event.pos()
         sel = QRect(self.start, self.end).normalized()
-        if self.long_mode:
-            # 长截图需要足够的宽度与高度才能滚动拼接
-            if sel.width() >= 3 and sel.height() >= 50:
-                self.done = True
-                self.regionSelected.emit(sel.translated(self.desktop_rect.topLeft()))
-                self.hide()
-            else:
-                self.cancel()
-            return
         if sel.width() >= 3 and sel.height() >= 3:
             self.done = True
             self.captured.emit(self.fullpix.copy(sel))
@@ -1200,14 +1546,6 @@ class CaptureOverlay(QWidget):
             self.cancel()
         elif event.key() in (Qt.Key_Return, Qt.Key_Enter) and self.selecting:
             sel = QRect(self.start, self.end).normalized()
-            if self.long_mode:
-                if sel.width() >= 3 and sel.height() >= 50:
-                    self.done = True
-                    self.regionSelected.emit(sel.translated(self.desktop_rect.topLeft()))
-                    self.hide()
-                else:
-                    self.cancel()
-                return
             if sel.width() >= 3 and sel.height() >= 3:
                 self.done = True
                 self.captured.emit(self.fullpix.copy(sel))
@@ -1380,10 +1718,16 @@ class EditorWindow(QMainWindow):
         self._build_ui()
         self.refresh()
         screen = QApplication.primaryScreen().availableGeometry()
+        # 长图：高度明显超过一屏时给出滚动查看提示
+        self.is_long = pixmap.height() > screen.height()
         w = min(pixmap.width() + 36, screen.width() - 80)
         h = min(pixmap.height() + 140, screen.height() - 80)
         self.resize(max(w, 560), max(h, 360))
         self.move(screen.center().x() - self.width() // 2, screen.top() + 40)
+        if self.is_long:
+            self.status_label.setText(
+                "长图 %d × %d ｜ 滚轮或拖动右侧滚动条上下查看 ｜ %s"
+                % (pixmap.width(), pixmap.height(), SHORTCUTS))
 
     STYLE_SHEET = """
         QMainWindow { background: #EEF2F7; }
@@ -2380,24 +2724,24 @@ class TrayApp(QObject):
         self.editor.activateWindow()
 
     def start_long_capture(self):
-        """长截图：先框选区域（宽度=长图宽，高度=每屏高度），随后自动滚动拼接。"""
+        """长截图：全屏取景 → 手动滚动采集 → 停止后进入编辑页。"""
         if self.overlay is not None or self.long is not None:
             return
         self.capture_mode = "long"
         if self.editor is not None:
             self.editor.close()
             self.editor = None
-        self.overlay = CaptureOverlay(
-            hint="长截图：拖出区域（宽=长图宽，高=每屏高，建议≥200）  松手后自动滚动  |  Esc 取消",
-            long_mode=True)
-        self.overlay.regionSelected.connect(self._on_long_region)
+        self.overlay = LongSelectOverlay()
+        self.overlay.confirmed.connect(self._on_long_region)
         self.overlay.closed.connect(self._on_overlay_closed)
         self.overlay.show()
         self.overlay.raise_()
         self.overlay.activateWindow()
 
     def _on_long_region(self, rect):
-        self.overlay = None  # 浮层已自行隐藏
+        if self.overlay is not None:
+            self.overlay.close()
+            self.overlay = None  # 取景浮层已自行隐藏
         self.long_save_pending = False
         self.long = LongCapture(rect)
         self.long.finished.connect(self._on_long_done)
@@ -2405,10 +2749,10 @@ class TrayApp(QObject):
         self.long.cancelled.connect(self._on_long_cancelled)
         self.long.progress.connect(self._on_long_progress)
 
-        # 悬浮控制条：随时可停止并保存 / 取消
+        # 悬浮控制条：随时可停止并编辑 / 直接保存 / 取消
         self.long_bar = LongCaptureBar()
-        self.long_bar.save_requested.connect(self._long_stop_save)
-        self.long_bar.edit_requested.connect(self._long_stop_edit)
+        self.long_bar.stop_edit_requested.connect(self._long_stop_edit)
+        self.long_bar.stop_save_requested.connect(self._long_stop_save)
         self.long_bar.cancel_requested.connect(self._long_cancel)
         self.long_bar.move_beside(rect)
         self.long_bar.show()
@@ -2417,11 +2761,9 @@ class TrayApp(QObject):
         self.long.start()
 
     def _on_long_progress(self, height):
-        self.tray.setToolTip("%s  |  长截图中… 已拼接 %d 像素" % (APP_NAME, height))
+        self.tray.setToolTip("%s  |  长截图采集中… 已拼接 %d 像素" % (APP_NAME, height))
         if self.long_bar is not None:
-            frames = self.long.frames if self.long is not None else 0
-            self.long_bar.status.setText(
-                "已拼接 %d 像素 · 第 %d 屏" % (height, frames or 1))
+            self.long_bar.set_progress(height)
 
     def _long_stop_save(self):
         """停止并直接保存到截图文件夹。"""
@@ -2447,11 +2789,16 @@ class TrayApp(QObject):
             self.long_bar = None
 
     def _on_long_done(self, pixmap):
+        truncated = bool(self.long is not None and self.long.truncated)
         self.long = None
         self._hide_long_bar()
         self.tray.setToolTip(APP_NAME)
         if pixmap is None or pixmap.isNull():
             return
+        if truncated:
+            self.tray.showMessage(
+                APP_NAME, "已达到长图高度上限，已停止采集并交付当前内容",
+                QSystemTrayIcon.Information, 4000)
         if self.long_save_pending:
             self.long_save_pending = False
             path = os.path.join(
