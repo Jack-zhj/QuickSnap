@@ -52,6 +52,14 @@ HOTKEY_CANDIDATES = [
 ]
 DEFAULT_CLIP_MODS = MOD_ALT
 DEFAULT_CLIP_VK = 0x41  # A
+
+# 长截图专用热键（按优先级尝试）
+LONG_HOTKEY_ID = 30
+LONG_HOTKEY_CANDIDATES = [
+    ("Ctrl+Alt+L", MOD_CONTROL | MOD_ALT, 0x4C),
+    ("Ctrl+Alt+K", MOD_CONTROL | MOD_ALT, 0x4B),
+    ("Ctrl+Shift+L", MOD_CONTROL | MOD_SHIFT, 0x4C),
+]
 HANDLE_HIT = 12        # 手柄命中半径（像素），放大以便拖动
 TEXT_MIN_W = 60        # 文本框最小宽高
 TEXT_MIN_H = 32
@@ -337,6 +345,7 @@ class LongCapture(QObject):
 
     finished = pyqtSignal(QPixmap)
     failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
     progress = pyqtSignal(int)
 
     MAX_FRAMES = 50
@@ -350,20 +359,60 @@ class LongCapture(QObject):
         self.result = None
         self.prev = None
         self.no_new = 0
+        self.stopped = False
+        self.occluder = None  # 可能落在抓取区域内的控件（悬浮控制条），抓帧前临时隐藏
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self._step)
 
+    def set_occluder(self, widget):
+        self.occluder = widget
+
     def start(self):
         self.timer.start(self.START_DELAY)
 
+    def stop(self):
+        """用户点「停止」：立刻用已拼接内容结束。"""
+        if self.stopped:
+            return
+        self.stopped = True
+        self.timer.stop()
+        if self.result is None or self.result.isNull():
+            # 首帧还没抓到就点了停止：直接抓当前画面作为单帧，避免用户看到"什么都没发生"
+            cur = self._grab()
+            if cur.isNull():
+                self.cancelled.emit()
+            else:
+                self.finished.emit(cur)
+        else:
+            self.finished.emit(self.result)
+
+    def cancel(self):
+        """用户点「取消」：丢弃已拼接内容。"""
+        if self.stopped:
+            return
+        self.stopped = True
+        self.timer.stop()
+        self.cancelled.emit()
+
     def _grab(self):
+        occ = self.occluder
+        restore = False
+        # 控制条若与抓取区域相交，会把自己拍进长图，抓帧瞬间先隐藏
+        if occ is not None and occ.isVisible() and occ.geometry().intersects(self.rect):
+            occ.hide()
+            QApplication.processEvents()
+            restore = True
         full, _ = grab_screens()
+        if restore:
+            occ.show()
         if full.isNull():
             return QPixmap()
         return full.copy(self.rect)
 
     def _step(self):
+        if self.stopped:
+            return
         cur = self._grab()
         if cur.isNull():
             self.failed.emit("抓取屏幕失败")
@@ -416,6 +465,92 @@ class LongCapture(QObject):
         _scroll_at(c.x(), c.y(), -WHEEL_DELTA * notch)
 
 
+class LongCaptureBar(QWidget):
+    """长截图悬浮控制条（常驻最上层）：实时进度 + 停止并保存 / 停止并编辑 / 取消。
+
+    位置会自动避开框选区域，避免被拍进长图；实在避不开时由 LongCapture 抓帧瞬间隐藏。
+    """
+
+    save_requested = pyqtSignal()
+    edit_requested = pyqtSignal()
+    cancel_requested = pyqtSignal()
+
+    BAR_H = 58
+
+    def __init__(self):
+        super().__init__(None)
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 12, 14, 12)
+        lay.setSpacing(9)
+
+        self.status = QLabel("正在准备抓取…")
+        self.status.setStyleSheet("color:#EAF7EE; font-size:12px; font-weight:600; background:transparent;")
+        lay.addWidget(self.status)
+        lay.addSpacing(8)
+
+        self.btn_save = self._mk_button("停止并保存", "#16A34A", "#15803D")
+        self.btn_save.clicked.connect(self.save_requested.emit)
+        lay.addWidget(self.btn_save)
+
+        self.btn_edit = self._mk_button("停止并编辑", "#475569", "#334155")
+        self.btn_edit.clicked.connect(self.edit_requested.emit)
+        lay.addWidget(self.btn_edit)
+
+        self.btn_cancel = self._mk_button("取消", "transparent", "rgba(255,255,255,0.10)", border=True)
+        self.btn_cancel.clicked.connect(self.cancel_requested.emit)
+        lay.addWidget(self.btn_cancel)
+
+        self.setFixedHeight(self.BAR_H)
+        # 用最长进度文案占位量出宽度，避免运行中文字被截断
+        self.status.setText("已拼接 999999 像素 · 第 50 屏")
+        self.adjustSize()
+        self.setFixedWidth(self.sizeHint().width())
+        self.status.setText("正在准备抓取…")
+
+    def _mk_button(self, text, bg, hover, border=False):
+        b = QPushButton(text)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setFixedHeight(32)
+        outline = "border:1px solid rgba(255,255,255,0.35);" if border else "border:none;"
+        b.setStyleSheet(
+            "QPushButton{background:%s;color:#FFFFFF;%sborder-radius:6px;"
+            "padding:0 14px;font-size:12px;font-weight:600;}"
+            "QPushButton:hover{background:%s;}" % (bg, outline, hover)
+        )
+        return b
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(QPen(QColor(110, 231, 165, 110), 1))
+        p.setBrush(QColor(22, 30, 26, 240))
+        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 12, 12)
+        p.end()
+
+    def move_beside(self, rect):
+        """停靠在框选区域外侧（右→左→下→上），返回是否与抓取区域相交。"""
+        virt = QRect()
+        for s in QGuiApplication.screens():
+            virt = virt.united(s.geometry())
+        w, h, gap = self.width(), self.BAR_H, 12
+        spots = [
+            (rect.right() + gap + 1, rect.top()),
+            (rect.left() - gap - w, rect.top()),
+            (rect.left(), rect.bottom() + gap + 1),
+            (rect.left(), rect.top() - gap - h),
+        ]
+        for x, y in spots:
+            if virt.contains(QRect(x, y, w, h)):
+                self.move(x, y)
+                return False
+        self.move(virt.left() + gap, virt.top() + gap)
+        return self.geometry().intersects(rect)
+
+
 # ---------------------------------------------------------------- 全局热键
 # Windows 热键消息必须由本线程的消息循环接收，故使用独立的 Win32 消息线程。
 WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
@@ -450,6 +585,7 @@ class HotKeyWorker(QObject):
     triggered = pyqtSignal()          # 原候选热键：截图进编辑
     editor_triggered = pyqtSignal()   # F1：截图进编辑
     clipboard_triggered = pyqtSignal()  # Alt+A~L：截图直接进剪贴板
+    long_triggered = pyqtSignal()     # Ctrl+Alt+L：长截图
     status = pyqtSignal(dict)
 
     def __init__(self):
@@ -463,7 +599,7 @@ class HotKeyWorker(QObject):
                                   wintypes.UINT, wintypes.UINT]
         self.hwnd = None
         self.registered_ids = []
-        self.states = {"editor": "", "f1": False, "clip": ""}
+        self.states = {"editor": "", "f1": False, "clip": "", "long": ""}
         self._wndproc = WNDPROC(self._on_message)
 
     def _on_message(self, hwnd, msg, wparam, lparam):
@@ -472,6 +608,8 @@ class HotKeyWorker(QObject):
                 self.editor_triggered.emit()
             elif wparam == ALT_CLIP_BASE:
                 self.clipboard_triggered.emit()
+            elif wparam == LONG_HOTKEY_ID:
+                self.long_triggered.emit()
             else:
                 self.triggered.emit()
         elif msg == WM_APP_QUIT:
@@ -511,6 +649,12 @@ class HotKeyWorker(QObject):
             if u.RegisterHotKey(self.hwnd, ALT_CLIP_BASE, mods, vk):
                 self.registered_ids.append(ALT_CLIP_BASE)
                 states["clip"] = hotkey_text(mods, vk)
+            # 长截图热键
+            for text, lmods, lvk in LONG_HOTKEY_CANDIDATES:
+                if u.RegisterHotKey(self.hwnd, LONG_HOTKEY_ID, lmods, lvk):
+                    self.registered_ids.append(LONG_HOTKEY_ID)
+                    states["long"] = text
+                    break
             self.status.emit(dict(states))
             msg = MSG()
             while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
@@ -1983,9 +2127,12 @@ class TrayApp(QObject):
         self.overlay = None
         self.editor = None
         self.long = None
+        self.long_bar = None
+        self.long_save_pending = False
         self.capture_mode = "editor"
         self.hotkey_label = None
         self.clip_label = ""
+        self.long_label = ""
         self.f1_ok = False
         self.worker = None
         self.thread = None
@@ -2007,25 +2154,37 @@ class TrayApp(QObject):
             self.worker.triggered.connect(lambda: self.start_capture("editor"))
             self.worker.editor_triggered.connect(lambda: self.start_capture("editor"))
             self.worker.clipboard_triggered.connect(lambda: self.start_capture("clipboard"))
+            self.worker.long_triggered.connect(self.start_long_capture)
             self.worker.status.connect(self._on_hotkey_status)
             self.thread.start()
 
     def _on_hotkey_status(self, states):
         self.hotkey_label = states.get("editor") or None
         self.clip_label = states.get("clip", "")
+        self.long_label = states.get("long", "")
         self.f1_ok = states.get("f1", False)
         editor_key = self.hotkey_label or "托盘"
         clip_text = self.clip_label or "未生效（请到快捷键设置更换）"
+        long_text = self.long_label or "仅托盘菜单"
         self.tray.setToolTip(
-            "%s  |  截图编辑: %s / F1%s  |  截图到剪贴板: %s"
-            % (APP_NAME, editor_key, "" if self.f1_ok else "(占用)", clip_text)
+            "%s  |  截图编辑: %s / F1%s  |  截图到剪贴板: %s  |  长截图: %s"
+            % (APP_NAME, editor_key, "" if self.f1_ok else "(占用)", clip_text, long_text)
         )
         self.act_capture.setText("截图进编辑  " + editor_key)
         self.act_f1.setText("截图进编辑  F1" + ("" if self.f1_ok else "（被占用）"))
         self.act_clip.setText("截图到剪贴板  " + clip_text)
+        self.act_long.setText("长截图（滚动拼接）  " + long_text)
 
     def _build_menu(self):
         menu = QMenu()
+        # 长截图放在菜单最上方并配图标，作为最醒目的入口
+        self.act_long = QAction(self.icon, "长截图（滚动拼接）", menu)
+        self.act_long.triggered.connect(self.start_long_capture)
+        f = self.act_long.font()
+        f.setBold(True)
+        self.act_long.setFont(f)
+        menu.addAction(self.act_long)
+        menu.addSeparator()
         self.act_capture = QAction("截图进编辑", menu)
         self.act_capture.triggered.connect(lambda: self.start_capture("editor"))
         menu.addAction(self.act_capture)
@@ -2035,9 +2194,6 @@ class TrayApp(QObject):
         self.act_clip = QAction("截图到剪贴板", menu)
         self.act_clip.triggered.connect(lambda: self.start_capture("clipboard"))
         menu.addAction(self.act_clip)
-        self.act_long = QAction("长截图（滚动拼接）", menu)
-        self.act_long.triggered.connect(self.start_long_capture)
-        menu.addAction(self.act_long)
         self.act_settings = QAction("快捷键设置...", menu)
         self.act_settings.triggered.connect(self._open_settings)
         menu.addAction(self.act_settings)
@@ -2093,14 +2249,14 @@ class TrayApp(QObject):
 
     def start_long_capture(self):
         """长截图：先框选区域（宽度=长图宽，高度=每屏高度），随后自动滚动拼接。"""
-        if self.overlay is not None:
+        if self.overlay is not None or self.long is not None:
             return
         self.capture_mode = "long"
         if self.editor is not None:
             self.editor.close()
             self.editor = None
         self.overlay = CaptureOverlay(
-            hint="框选长截图区域：宽度=长图宽度，高度=每屏高度（建议≥200）  |  Esc 取消",
+            hint="长截图：拖出区域（宽=长图宽，高=每屏高，建议≥200）  松手后自动滚动  |  Esc 取消",
             long_mode=True)
         self.overlay.regionSelected.connect(self._on_long_region)
         self.overlay.closed.connect(self._on_overlay_closed)
@@ -2110,27 +2266,85 @@ class TrayApp(QObject):
 
     def _on_long_region(self, rect):
         self.overlay = None  # 浮层已自行隐藏
+        self.long_save_pending = False
         self.long = LongCapture(rect)
         self.long.finished.connect(self._on_long_done)
         self.long.failed.connect(self._on_long_failed)
+        self.long.cancelled.connect(self._on_long_cancelled)
         self.long.progress.connect(self._on_long_progress)
+
+        # 悬浮控制条：随时可停止并保存 / 取消
+        self.long_bar = LongCaptureBar()
+        self.long_bar.save_requested.connect(self._long_stop_save)
+        self.long_bar.edit_requested.connect(self._long_stop_edit)
+        self.long_bar.cancel_requested.connect(self._long_cancel)
+        self.long_bar.move_beside(rect)
+        self.long_bar.show()
+        self.long_bar.raise_()
+        self.long.set_occluder(self.long_bar)
         self.long.start()
 
     def _on_long_progress(self, height):
         self.tray.setToolTip("%s  |  长截图中… 已拼接 %d 像素" % (APP_NAME, height))
+        if self.long_bar is not None:
+            frames = self.long.frames if self.long is not None else 0
+            self.long_bar.status.setText(
+                "已拼接 %d 像素 · 第 %d 屏" % (height, frames or 1))
+
+    def _long_stop_save(self):
+        """停止并直接保存到截图文件夹。"""
+        self.long_save_pending = True
+        if self.long is not None:
+            self.long.stop()
+
+    def _long_stop_edit(self):
+        """停止并进入标注编辑窗口。"""
+        self.long_save_pending = False
+        if self.long is not None:
+            self.long.stop()
+
+    def _long_cancel(self):
+        self.long_save_pending = False
+        if self.long is not None:
+            self.long.cancel()
+
+    def _hide_long_bar(self):
+        if self.long_bar is not None:
+            self.long_bar.hide()
+            self.long_bar.deleteLater()
+            self.long_bar = None
 
     def _on_long_done(self, pixmap):
         self.long = None
+        self._hide_long_bar()
         self.tray.setToolTip(APP_NAME)
         if pixmap is None or pixmap.isNull():
+            return
+        if self.long_save_pending:
+            self.long_save_pending = False
+            path = os.path.join(
+                screenshot_dir(),
+                "长截图_%s.png" % datetime.now().strftime("%Y%m%d_%H%M%S"))
+            if pixmap.save(path, "PNG"):
+                self.tray.showMessage(APP_NAME, "长图已保存：\n" + path,
+                                      QSystemTrayIcon.Information, 4000)
+            else:
+                QMessageBox.warning(None, "保存失败", "无法写入文件：\n" + path)
             return
         self.editor = EditorWindow(pixmap, self.icon)
         self.editor.show()
         self.editor.raise_()
         self.editor.activateWindow()
 
+    def _on_long_cancelled(self):
+        self.long = None
+        self.long_save_pending = False
+        self._hide_long_bar()
+        self.tray.setToolTip(APP_NAME)
+
     def _on_long_failed(self, msg):
         self.long = None
+        self._hide_long_bar()
         self.tray.setToolTip(APP_NAME)
         QMessageBox.warning(None, "长截图失败", msg)
 
@@ -2225,15 +2439,24 @@ class TrayApp(QObject):
             None, "关于 " + APP_NAME,
             "QuickSnap 轻量截图工具\n\n"
             "截图进编辑：%s / F1%s\n"
+            "长截图（滚动拼接）：%s\n"
             "截图到剪贴板：%s（可在托盘菜单「快捷键设置」中修改）\n"
             "默认已静默开启开机自启，可在托盘菜单关闭。\n"
-            "标注窗口支持文字、直线、箭头、矩形、椭圆。\n"
+            "标注窗口支持文字、直线、箭头、矩形、椭圆、马赛克、图章、画笔、橡皮擦、OCR。\n"
             "关闭窗口后程序静默驻留右下角托盘，右键退出才是真正退出。"
             % (self.hotkey_label or "托盘图标",
-               "" if self.f1_ok else "（被占用）", self.clip_label or "未生效")
+               "" if self.f1_ok else "（被占用）",
+               self.long_label or "托盘菜单",
+               self.clip_label or "未生效")
         )
 
     def quit(self):
+        if self.long is not None:
+            try:
+                self.long.cancel()
+            except Exception:
+                pass
+        self._hide_long_bar()
         if self.worker is not None:
             try:
                 self.worker.stop()
