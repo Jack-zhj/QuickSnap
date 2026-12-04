@@ -17,12 +17,13 @@ from ctypes import wintypes
 from datetime import datetime
 
 from PyQt5.QtCore import (
-    QObject, QPoint, QRect, QSettings, QStandardPaths, QThread, QTimer, Qt, pyqtSignal,
+    QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, QStandardPaths,
+    QThread, QTimer, Qt, pyqtSignal,
 )
 from PyQt5.QtGui import (
     QBrush, QColor, QCursor, QFont, QGuiApplication, QIcon, QImage,
-    QLinearGradient, QPainter, QPen, QPixmap, QRegion, QTextCharFormat, QTextCursor,
-    QTextDocument,
+    QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion,
+    QTextCharFormat, QTextCursor, QTextDocument,
 )
 from PyQt5.QtWidgets import (
     QAction, QApplication, QButtonGroup, QCheckBox, QColorDialog,
@@ -90,6 +91,225 @@ TOOL_HINTS = {
     "ocr": "OCR 识别：在图片上拖框选中文字区域，松开即离线识别（0 或 Ctrl+Shift+O 切换）",
 }
 SHORTCUTS = "1文字 2直线 3矩形 4椭圆 5箭头 6马赛克 7图章 8画笔 9橡皮 0OCR · Ctrl+Z撤销 Ctrl+S保存 Ctrl+C只复制 Ctrl+Shift+C复制并关闭"
+
+# 编辑器工具栏：图标键 / 名称 / 数字快捷键（按钮上只显示图标，名称与说明放 tooltip）
+TOOL_SPECS = [
+    ("text", "文字", "1"),
+    ("line", "直线", "2"),
+    ("arrow", "箭头", "5"),
+    ("rect", "矩形框", "3"),
+    ("ellipse", "椭圆框", "4"),
+    ("mosaic", "马赛克", "6"),
+    ("stamp", "图章", "7"),
+    ("pen", "画笔", "8"),
+    ("eraser", "橡皮擦", "9"),
+    ("ocr", "OCR 识别", "0"),
+]
+
+
+# ---------------------------------------------------------------- 矢量图标
+# 工具栏按钮全部改为图标按钮：图标用 QPainter 现场绘制，不依赖任何外部
+# png/svg 资源（打包体积不变），并带 2x 超采样，高分屏下依然锐利。
+# 绘制坐标系固定为 22×22，实际输出尺寸由 size 参数决定。
+ICON_UNIT = 22.0
+_ICON_CACHE = {}
+
+
+def _paint_icon(p, key, c, bg):
+    """在 22×22 坐标系内绘制图标。c 为线条色，bg 为按钮底色（用于镂空）。"""
+    pen = QPen(c, 1.9)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    if key == "text":
+        f = QFont("Arial")
+        f.setPixelSize(15)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(QRectF(0, 0, 22, 17), Qt.AlignCenter, "T")
+        p.setPen(QPen(c, 1.7))
+        p.drawLine(QPointF(5.2, 19.2), QPointF(16.8, 19.2))
+
+    elif key == "line":
+        p.drawLine(QPointF(4.6, 17.4), QPointF(17.4, 4.6))
+        p.setBrush(c)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(4.6, 17.4), 1.5, 1.5)
+        p.drawEllipse(QPointF(17.4, 4.6), 1.5, 1.5)
+
+    elif key == "arrow":
+        p.drawLine(QPointF(4.6, 17.4), QPointF(16.6, 5.4))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(18.2, 3.8), QPointF(17.6, 10.0),
+                                 QPointF(12.0, 4.4)]))
+
+    elif key == "rect":
+        p.drawRoundedRect(QRectF(4.0, 5.6, 14.0, 10.8), 2.2, 2.2)
+
+    elif key == "ellipse":
+        p.drawEllipse(QRectF(3.4, 6.0, 15.2, 10.0))
+
+    elif key == "mosaic":
+        cell, gap = 4.0, 1.2
+        for gy in range(3):
+            for gx in range(3):
+                col = QColor(c)
+                col.setAlpha(235 if (gx + gy) % 2 == 0 else 95)
+                p.fillRect(QRectF(4.0 + gx * (cell + gap),
+                                  4.6 + gy * (cell + gap), cell, cell), col)
+
+    elif key == "stamp":
+        p.drawRoundedRect(QRectF(8.8, 3.2, 4.4, 4.2), 1.4, 1.4)
+        p.drawLine(QPointF(11.0, 7.4), QPointF(11.0, 9.6))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(7.2, 9.8), QPointF(14.8, 9.8),
+                                 QPointF(16.8, 15.0), QPointF(5.2, 15.0)]))
+        p.setPen(QPen(c, 2.2))
+        p.drawLine(QPointF(3.6, 18.6), QPointF(18.4, 18.6))
+
+    elif key == "pen":
+        thick = QPen(c, 4.4)
+        thick.setCapStyle(Qt.RoundCap)
+        p.setPen(thick)
+        p.drawLine(QPointF(8.6, 13.4), QPointF(15.2, 6.8))
+        p.setPen(QPen(c, 1.8))
+        p.drawLine(QPointF(6.6, 15.4), QPointF(4.4, 17.6))
+        p.setPen(QPen(c, 1.2))
+        p.drawLine(QPointF(11.0, 5.4), QPointF(16.6, 11.0))
+
+    elif key == "eraser":
+        p.drawPolygon(QPolygonF([QPointF(6.4, 13.0), QPointF(11.8, 7.6),
+                                 QPointF(18.0, 13.8), QPointF(12.6, 19.2)]))
+        p.setPen(QPen(c, 1.5))
+        p.drawLine(QPointF(9.1, 10.3), QPointF(15.3, 16.5))
+        light = QColor(c)
+        light.setAlpha(110)
+        p.setPen(QPen(light, 1.4))
+        p.drawLine(QPointF(2.6, 19.4), QPointF(9.4, 19.4))
+
+    elif key == "ocr":
+        L = 4.4
+        for (x, y, dx, dy) in ((3.2, 3.6, 1, 1), (18.8, 3.6, -1, 1),
+                               (3.2, 18.4, 1, -1), (18.8, 18.4, -1, -1)):
+            p.drawLine(QPointF(x, y), QPointF(x + dx * L, y))
+            p.drawLine(QPointF(x, y), QPointF(x, y + dy * L))
+        p.setPen(QPen(c, 1.5))
+        p.drawLine(QPointF(7.0, 9.0), QPointF(15.0, 9.0))
+        p.drawLine(QPointF(7.0, 12.6), QPointF(12.6, 12.6))
+
+    elif key == "undo":
+        # 回旋箭头：顶部横线 + 右侧下弯，箭头指向左侧（经典“撤销”造型）
+        path = QPainterPath()
+        path.moveTo(6.4, 8.2)
+        path.lineTo(12.4, 8.2)
+        path.cubicTo(17.2, 8.2, 18.2, 12.8, 16.2, 15.6)
+        path.cubicTo(14.8, 17.6, 12.6, 18.4, 10.6, 18.4)
+        p.drawPath(path)
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(4.4, 8.2), QPointF(8.6, 5.2),
+                                 QPointF(8.6, 11.2)]))
+
+    elif key == "copy":
+        p.drawRoundedRect(QRectF(3.6, 3.6, 9.6, 11.0), 1.8, 1.8)
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(8.8, 7.4, 9.6, 11.0), 1.8, 1.8)
+
+    elif key == "copyClose":
+        p.drawRoundedRect(QRectF(2.4, 2.4, 8.4, 9.8), 1.7, 1.7)
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(6.8, 6.0, 8.4, 9.8), 1.7, 1.7)
+        # 右下角“关闭”角标（底色描边把角标与前页分开）
+        p.setPen(QPen(bg, 1.8))
+        p.setBrush(QColor("#15803D"))
+        p.drawEllipse(QPointF(17.0, 17.0), 4.3, 4.3)
+        p.setPen(QPen(QColor("#FFFFFF"), 1.8))
+        p.drawLine(QPointF(15.4, 15.4), QPointF(18.6, 18.6))
+        p.drawLine(QPointF(18.6, 15.4), QPointF(15.4, 18.6))
+
+    elif key == "save":
+        p.drawLine(QPointF(11.0, 3.4), QPointF(11.0, 12.6))
+        p.drawLine(QPointF(11.0, 13.4), QPointF(7.2, 9.6))
+        p.drawLine(QPointF(11.0, 13.4), QPointF(14.8, 9.6))
+        p.setPen(QPen(c, 1.9))
+        p.drawPolyline(QPolygonF([QPointF(4.4, 14.8), QPointF(4.4, 18.2),
+                                  QPointF(17.6, 18.2), QPointF(17.6, 14.8)]))
+
+    elif key == "play":
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(7.6, 4.8), QPointF(17.4, 11.0),
+                                 QPointF(7.6, 17.2)]))
+
+    elif key == "stop":
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawRoundedRect(QRectF(6.2, 6.2, 9.6, 9.6), 2.2, 2.2)
+
+    elif key == "close":
+        p.setPen(QPen(c, 2.1))
+        p.drawLine(QPointF(6.2, 6.2), QPointF(15.8, 15.8))
+        p.drawLine(QPointF(15.8, 6.2), QPointF(6.2, 15.8))
+
+    elif key == "longshot":
+        # 长截图：上下箭头 + 中间两条横线，表示“连续向下拼接”
+        p.drawLine(QPointF(11.0, 3.2), QPointF(11.0, 8.4))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(11.0, 3.0), QPointF(7.6, 6.6),
+                                 QPointF(14.4, 6.6)]))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(c, 1.9))
+        p.drawLine(QPointF(5.0, 11.0), QPointF(17.0, 11.0))
+        p.drawLine(QPointF(5.0, 14.6), QPointF(17.0, 14.6))
+        p.setPen(Qt.NoPen)
+        p.setBrush(c)
+        p.drawPolygon(QPolygonF([QPointF(11.0, 19.4), QPointF(7.6, 15.8),
+                                 QPointF(14.4, 15.8)]))
+
+
+def _icon_pixmap(key, size=20, color="#166534", bg="#FFF8E7", dpr=2):
+    # 位图按 size*dpr 设备像素创建，并声明 DPR：QPainter 随即以逻辑坐标作画，
+    # 因此这里只需把 22 单位的绘制坐标系缩放到 size，不能再乘 dpr。
+    pm = QPixmap(int(round(size * dpr)), int(round(size * dpr)))
+    pm.setDevicePixelRatio(dpr)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.scale(size / ICON_UNIT, size / ICON_UNIT)
+    _paint_icon(p, key, QColor(color), QColor(bg))
+    p.end()
+    return pm
+
+
+def make_icon(key, size=20, color="#166534", bg="#FFF8E7"):
+    """普通图标（浅底深色线条）。"""
+    cache_key = (key, size, color, bg)
+    if cache_key not in _ICON_CACHE:
+        _ICON_CACHE[cache_key] = QIcon(_icon_pixmap(key, size, color, bg))
+    return _ICON_CACHE[cache_key]
+
+
+def make_toggle_icon(key, size=20, color="#166534", active="#0F5132", bg="#FFF8E7"):
+    """可选中按钮的图标：选中态用更深更浓的颜色，配合边框突出当前工具。"""
+    cache_key = (key, size, color, active, bg, "toggle")
+    if cache_key not in _ICON_CACHE:
+        icon = QIcon()
+        icon.addPixmap(_icon_pixmap(key, size, color, bg), QIcon.Normal, QIcon.Off)
+        icon.addPixmap(_icon_pixmap(key, size, active, bg), QIcon.Normal, QIcon.On)
+        _ICON_CACHE[cache_key] = icon
+    return _ICON_CACHE[cache_key]
+
+
+def tool_tooltip(key, title, keycap):
+    hint = TOOL_HINTS.get(key, "")
+    hint = hint.split("：", 1)[-1] if "：" in hint else hint
+    return "%s（快捷键 %s）\n%s" % (title, keycap, hint)
+
 
 
 def hit_resize_handle(rect, pos, radius=HANDLE_HIT):
@@ -645,7 +865,7 @@ class LongCaptureBar(QWidget):
         self.status = QLabel("已拼接 0 像素")
         self.status.setStyleSheet(
             "color:#EAF7EE; font-size:13px; font-weight:700; background:transparent;")
-        self.hint = QLabel("缓慢滚动目标窗口（滚轮 / 拖动滚动条），完成后点「停止并编辑」")
+        self.hint = QLabel("缓慢滚动目标窗口（滚轮 / 拖动滚动条）· 完成后点 ■ 停止并编辑，或点 ↓ 直接保存")
         self.hint.setStyleSheet(
             "color:rgba(234,247,238,0.72); font-size:11px; background:transparent;")
         col.addWidget(self.status)
@@ -653,16 +873,19 @@ class LongCaptureBar(QWidget):
         lay.addLayout(col)
         lay.addSpacing(14)
 
-        self.btn_stop = self._mk_button("停止并编辑", "#16A34A", "#15803D")
+        self.btn_stop = self._mk_button(
+            "stop", "停止并编辑（长图进入标注窗口）", "#16A34A", "#15803D")
         self.btn_stop.clicked.connect(self.stop_edit_requested.emit)
         lay.addWidget(self.btn_stop)
 
-        self.btn_save = self._mk_button("直接保存", "#475569", "#334155")
+        self.btn_save = self._mk_button(
+            "save", "停止并直接保存到截图文件夹", "#475569", "#334155")
         self.btn_save.clicked.connect(self.stop_save_requested.emit)
         lay.addWidget(self.btn_save)
 
-        self.btn_cancel = self._mk_button("取消", "transparent", "rgba(255,255,255,0.10)",
-                                          border=True)
+        self.btn_cancel = self._mk_button(
+            "close", "取消本次长截图（不保存）", "transparent",
+            "rgba(255,255,255,0.10)", border=True)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
         lay.addWidget(self.btn_cancel)
 
@@ -676,14 +899,16 @@ class LongCaptureBar(QWidget):
     def set_progress(self, height):
         self.status.setText("已拼接 %d 像素" % int(height))
 
-    def _mk_button(self, text, bg, hover, border=False):
-        b = QPushButton(text)
+    def _mk_button(self, icon_key, tip, bg, hover, border=False, width=38):
+        b = QPushButton()
         b.setCursor(Qt.PointingHandCursor)
-        b.setFixedHeight(32)
+        b.setFixedSize(width, 32)
+        b.setIcon(make_icon(icon_key, 18, "#FFFFFF", bg if bg != "transparent" else "#161E1A"))
+        b.setIconSize(QSize(18, 18))
+        b.setToolTip(tip)
         outline = "border:1px solid rgba(255,255,255,0.35);" if border else "border:none;"
         b.setStyleSheet(
-            "QPushButton{background:%s;color:#FFFFFF;%sborder-radius:6px;"
-            "padding:0 14px;font-size:12px;font-weight:600;}"
+            "QPushButton{background:%s;%sborder-radius:6px;padding:0;}"
             "QPushButton:hover{background:%s;}" % (bg, outline, hover)
         )
         return b
@@ -721,9 +946,9 @@ class LongCaptureBar(QWidget):
 class LongSelectOverlay(QWidget):
     """长截图取景窗口（全屏模式）。
 
-    冻结当前桌面并整体压暗，用户拖出取景矩形后，右下弹出操作面板，
-    点「开启长截图」才真正开始采集；这样用户可以先确认取景范围，
-    避免像旧版一样一松手就直接开滚。
+    冻结当前桌面并整体压暗，拖动时四边实时高亮（光晕 + 粗边 + 四角直角），
+    松手后右下弹出操作面板，点面板上的 ▶ 才真正开始采集；这样用户可以先
+    确认取景范围，避免像旧版一样一松手就直接开滚。
     """
 
     confirmed = pyqtSignal(QRect)  # 取景区域（屏幕坐标）
@@ -745,6 +970,7 @@ class LongSelectOverlay(QWidget):
         self.dragging = False
         self.done = False
         self.sel = QRect()
+        self._cursor = QPoint()   # 当前鼠标位置，用于十字准线
         self._build_panel()
 
     # ---------- 操作面板 ----------
@@ -767,31 +993,37 @@ class LongSelectOverlay(QWidget):
         tip.setStyleSheet("color:rgba(234,247,238,0.66);font-size:11px;background:transparent;")
         lay.addWidget(tip)
 
+        tip2 = QLabel("点 ▶ 开始采集，滚轮或拖动滚动条向下滚动")
+        tip2.setStyleSheet("color:rgba(134,239,172,0.86);font-size:11px;background:transparent;")
+        lay.addWidget(tip2)
+
         row = QHBoxLayout()
         row.setSpacing(8)
         row.addStretch(1)
-        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel = QPushButton()
         self.btn_cancel.setCursor(Qt.PointingHandCursor)
-        self.btn_cancel.setFixedHeight(32)
-        self.btn_cancel.setMinimumWidth(70)
+        self.btn_cancel.setFixedSize(36, 32)
+        self.btn_cancel.setIcon(make_icon("close", 18, "#EAF7EE", "#161E1A"))
+        self.btn_cancel.setIconSize(QSize(18, 18))
+        self.btn_cancel.setToolTip("取消长截图（Esc）")
         self.btn_cancel.setStyleSheet(
-            "QPushButton{background:transparent;color:#EAF7EE;"
-            "border:1px solid rgba(255,255,255,0.35);border-radius:6px;"
-            "padding:0 10px;font-size:12px;}"
+            "QPushButton{background:transparent;"
+            "border:1px solid rgba(255,255,255,0.35);border-radius:6px;padding:0;}"
             "QPushButton:hover{background:rgba(255,255,255,0.10);}")
         self.btn_cancel.clicked.connect(self.cancel)
         row.addWidget(self.btn_cancel)
 
-        self.btn_start = QPushButton("开启长截图")
+        self.btn_start = QPushButton()
         self.btn_start.setCursor(Qt.PointingHandCursor)
-        self.btn_start.setFixedHeight(32)
-        self.btn_start.setMinimumWidth(112)
+        self.btn_start.setFixedSize(46, 32)
         self.btn_start.setDefault(True)
+        self.btn_start.setIcon(make_icon("play", 18, "#FFFFFF", "#16A34A"))
+        self.btn_start.setIconSize(QSize(18, 18))
+        self.btn_start.setToolTip("开启长截图（Enter）\n开始后缓慢向下滚动目标窗口即可连续采集")
         self.btn_start.setStyleSheet(
-            "QPushButton{background:#16A34A;color:#FFFFFF;border:none;border-radius:6px;"
-            "padding:0 10px;font-size:12px;font-weight:700;}"
+            "QPushButton{background:#16A34A;border:none;border-radius:6px;padding:0;}"
             "QPushButton:hover{background:#15803D;}"
-            "QPushButton:disabled{background:#3F5B4A;color:#9DB3A6;}")
+            "QPushButton:disabled{background:#3F5B4A;}")
         self.btn_start.clicked.connect(self._confirm)
         row.addWidget(self.btn_start)
         lay.addLayout(row)
@@ -800,8 +1032,8 @@ class LongSelectOverlay(QWidget):
 
     def _place_panel(self):
         self.panel.adjustSize()
-        if self.panel.width() < 430:
-            self.panel.setFixedWidth(430)
+        if self.panel.width() < 330:
+            self.panel.setFixedWidth(330)
         w, h = self.panel.width(), self.panel.height()
         sel = self.sel
         gap = 10
@@ -821,10 +1053,20 @@ class LongSelectOverlay(QWidget):
         self.panel.move(max(8, sel.right() - w - 8), max(8, sel.top() + 8))
 
     # ---------- 绘制 ----------
+    def _live_rect(self):
+        """拖动中返回实时矩形；松手后返回已确认的取景矩形。"""
+        if self.dragging:
+            r = QRect(self.start, self.end).normalized()
+            return r.intersected(QRect(0, 0, self.width(), self.height()))
+        return QRect(self.sel)
+
     def paintEvent(self, event):
         p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
         p.drawPixmap(0, 0, self.fullpix)
-        if self.sel.isEmpty():
+
+        cur = self._live_rect()
+        if cur.width() < 2 or cur.height() < 2:
             p.fillRect(self.rect(), QColor(0, 0, 0, 120))
             p.setPen(QColor(255, 255, 255))
             font = QFont("Microsoft YaHei", 15)
@@ -836,35 +1078,86 @@ class LongSelectOverlay(QWidget):
             p.setPen(QColor(200, 245, 215))
             p.drawText(self.rect().adjusted(0, 40, 0, 40), Qt.AlignCenter,
                        "Esc 取消    可反复拖动重新框选")
+            # 十字准线：按下前就能看清鼠标所在位置
+            self._paint_crosshair(p)
         else:
-            region = QRegion(self.rect()).subtracted(QRegion(self.sel))
-            p.setClipRegion(region)
-            p.fillRect(self.rect(), QColor(0, 0, 0, 120))
+            # 选区之外压暗，选区之内保持原亮度，形成清晰对比
+            p.setClipRegion(QRegion(self.rect()).subtracted(QRegion(cur)))
+            p.fillRect(self.rect(), QColor(0, 0, 0, 150))
             p.setClipping(False)
-            p.setPen(QPen(QColor("#22C55E"), 2))
-            p.drawRect(self.sel.adjusted(0, 0, -1, -1))
-            # 四角加粗标记，突出取景范围
-            p.setPen(QPen(QColor("#86EFAC"), 4))
-            L = 18
-            for (cx, cy, dx, dy) in ((self.sel.left(), self.sel.top(), 1, 1),
-                                     (self.sel.right(), self.sel.top(), -1, 1),
-                                     (self.sel.left(), self.sel.bottom(), 1, -1),
-                                     (self.sel.right(), self.sel.bottom(), -1, -1)):
-                p.drawLine(cx, cy, cx + dx * L, cy)
-                p.drawLine(cx, cy, cx, cy + dy * L)
-            # 尺寸标签
-            label = "%d × %d" % (self.sel.width(), self.sel.height())
-            p.setFont(QFont("Microsoft YaHei", 10))
-            tw = p.fontMetrics().width(label) + 14
-            ty = self.sel.top() - 24
-            if ty < 2:
-                ty = self.sel.top() + 4
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(22, 30, 26, 230))
-            p.drawRoundedRect(self.sel.left(), ty, tw, 20, 4, 4)
-            p.setPen(QColor("#86EFAC"))
-            p.drawText(QRect(self.sel.left(), ty, tw, 20), Qt.AlignCenter, label)
+            self._paint_frame(p, cur)
+            self._paint_badge(p, cur)
         p.end()
+
+    def _paint_frame(self, p, r):
+        """上下左右四条边框高亮：外发光 + 亮绿实线 + 内侧提亮 + 四角加粗。
+
+        拖动过程中同样实时绘制，所以用户随时能看到自己当前框住的区域。
+        """
+        frame = QRectF(r).adjusted(0.5, 0.5, -0.5, -0.5)
+
+        # 1) 外侧光晕：由外向内加亮，只落在选区之外，浅色/深色背景都能凸显
+        p.setBrush(Qt.NoBrush)
+        for band, alpha in ((14, 18), (9, 34), (5, 62)):
+            p.setPen(QPen(QColor(34, 197, 94, alpha), band))
+            p.drawRect(frame.adjusted(-band / 2.0, -band / 2.0,
+                                      band / 2.0, band / 2.0))
+
+        # 2) 四条边分别画实线（不用 drawRect，便于逐边加粗与后续扩展）
+        l, t, rr, b = frame.left(), frame.top(), frame.right(), frame.bottom()
+        p.setPen(QPen(QColor("#22C55E"), 3))
+        p.drawLine(QPointF(l, t), QPointF(rr, t))    # 上
+        p.drawLine(QPointF(l, b), QPointF(rr, b))    # 下
+        p.drawLine(QPointF(l, t), QPointF(l, b))     # 左
+        p.drawLine(QPointF(rr, t), QPointF(rr, b))   # 右
+
+        # 3) 内侧 1px 浅绿描边：浅色背景（白底网页）上也能分辨边界
+        p.setPen(QPen(QColor(190, 255, 214, 120), 1))
+        p.drawRect(frame.adjusted(2.5, 2.5, -2.5, -2.5))
+
+        # 4) 四角加粗直角，落点一眼可辨
+        p.setPen(QPen(QColor("#86EFAC"), 4))
+        L = 24
+        for (cx, cy, dx, dy) in ((l, t, 1, 1), (rr, t, -1, 1),
+                                 (l, b, 1, -1), (rr, b, -1, -1)):
+            p.drawLine(QPointF(cx, cy), QPointF(cx + dx * L, cy))
+            p.drawLine(QPointF(cx, cy), QPointF(cx, cy + dy * L))
+
+    def _paint_badge(self, p, r):
+        """尺寸标签：显示当前取景宽高，拖动时实时刷新。"""
+        label = "%d × %d" % (r.width(), r.height())
+        p.setFont(QFont("Microsoft YaHei", 10))
+        tw = p.fontMetrics().width(label) + 16
+        ty = r.top() - 26
+        if ty < 2:
+            ty = r.top() + 6
+        tx = r.left()
+        if tx < 2:
+            tx = 2
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(22, 30, 26, 235))
+        p.drawRoundedRect(QRectF(tx, ty, tw, 21), 4, 4)
+        p.setPen(QColor("#BBF7D0"))
+        p.drawText(QRectF(tx, ty, tw, 21), Qt.AlignCenter, label)
+
+    def _paint_crosshair(self, p):
+        """未开始框选时的十字准线 + 坐标，帮助用户对准起始位置。"""
+        pos = self._cursor
+        if pos.isNull():
+            return
+        p.setPen(QPen(QColor(134, 239, 172, 130), 1, Qt.DashLine))
+        p.drawLine(QPointF(0, pos.y()), QPointF(self.width(), pos.y()))
+        p.drawLine(QPointF(pos.x(), 0), QPointF(pos.x(), self.height()))
+        # 坐标固定显示在左下角：跟随鼠标会和居中的提示文字打架
+        label = "鼠标位置  %d, %d" % (pos.x(), pos.y())
+        p.setFont(QFont("Microsoft YaHei", 9))
+        tw = p.fontMetrics().width(label) + 16
+        bx, by = 14, self.height() - 34
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(22, 30, 26, 210))
+        p.drawRoundedRect(QRectF(bx, by, tw, 19), 4, 4)
+        p.setPen(QColor("#BBF7D0"))
+        p.drawText(QRectF(bx, by, tw, 19), Qt.AlignCenter, label)
 
     # ---------- 鼠标 / 键盘 ----------
     def mousePressEvent(self, event):
@@ -880,9 +1173,15 @@ class LongSelectOverlay(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event):
+        self._cursor = event.pos()
         if self.dragging:
             self.end = event.pos()
-            self.update()
+        self.update()
+
+    def leaveEvent(self, event):
+        self._cursor = QPoint()
+        self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton or not self.dragging:
@@ -1750,9 +2049,24 @@ class EditorWindow(QMainWindow):
             border: 2px solid #15803D; padding: 4px 9px;
         }
         QPushButton:checked:hover { background: #FFFDF5; }
+        QPushButton#iconBtn {
+            background: #FFF8E7; border: 1px solid #C9E9D2;
+            border-radius: 7px; padding: 0; min-width: 0;
+        }
+        QPushButton#iconBtn:hover { background: #FFFFFF; border-color: #4ADE80; }
+        QPushButton#iconBtn:pressed { background: #EAF7EE; }
+        QPushButton#iconBtn:checked {
+            background: #FFFFFF; border: 2px solid #15803D;
+            padding: 0;
+        }
         QPushButton#colorBtn {
             background: #FFF8E7; border: 1px solid #C9E9D2;
-            padding: 2px; min-width: 30px;
+            border-radius: 7px; padding: 0; min-width: 0;
+        }
+        QPushButton#colorBtn:hover { border-color: #4ADE80; }
+        QToolTip {
+            background: #FFFFFF; color: #14532D; border: 1px solid #86EFAC;
+            padding: 5px 8px; font-size: 11px;
         }
         QLabel { color: #166534; font-size: 12px; }
         QLabel#section { color: #15803D; font-size: 11px; font-weight: bold; padding: 0 2px; }
@@ -1778,6 +2092,25 @@ class EditorWindow(QMainWindow):
         line.setFixedHeight(20)
         return line
 
+    def _icon_button(self, key, tip, slot=None, toggle=False, checked=False,
+                     size=30, gloss="#166534", bg="#FFF8E7"):
+        """统一的图标按钮：固定方形、无文字、悬停提示说明用途与快捷键。"""
+        btn = QPushButton()
+        btn.setObjectName("iconBtn")
+        btn.setCheckable(toggle)
+        if toggle:
+            btn.setChecked(checked)
+            btn.setIcon(make_toggle_icon(key, 20, gloss, "#0F5132", bg))
+        else:
+            btn.setIcon(make_icon(key, 20, gloss, bg))
+        btn.setIconSize(QSize(20, 20))
+        btn.setFixedSize(size, size)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(tip)
+        if slot is not None:
+            btn.clicked.connect(slot)
+        return btn
+
     def _build_ui(self):
         self.setStyleSheet(self.STYLE_SHEET)
 
@@ -1787,7 +2120,7 @@ class EditorWindow(QMainWindow):
         rows.setContentsMargins(10, 8, 10, 8)
         rows.setSpacing(7)
 
-        # 第一行：9 个绘制工具
+        # 第一行：10 个绘制工具（仅图标，名称/快捷键/说明见 tooltip）
         row1 = QHBoxLayout()
         row1.setSpacing(5)
         lbl = QLabel("标注")
@@ -1795,24 +2128,18 @@ class EditorWindow(QMainWindow):
         row1.addWidget(lbl)
         self.group = QButtonGroup(self)
         self.group.setExclusive(True)
-        for key, text in (("text", "文字 T"), ("line", "直线 L"),
-                          ("arrow", "箭头 A"), ("rect", "矩形 R"),
-                          ("ellipse", "椭圆 O"), ("mosaic", "马赛克 M"),
-                          ("stamp", "图章 S"), ("pen", "画笔 P"),
-                          ("eraser", "橡皮 E"), ("ocr", "OCR 识别")):
-            btn = QPushButton(text)
-            btn.setCheckable(True)
-            btn.setChecked(key == self.tool)
+        for key, title, cap in TOOL_SPECS:
+            btn = self._icon_button(
+                key, tool_tooltip(key, title, cap),
+                toggle=True, checked=(key == self.tool))
             btn.setProperty("tool", key)
-            # 统一最小高度，避免选中态尺寸跳动；宽度按内容自适应
-            btn.setMinimumHeight(26)
             self.group.addButton(btn)
             row1.addWidget(btn)
         row1.addStretch(1)
         self.group.buttonClicked.connect(self._on_tool_clicked)
         rows.addLayout(row1)
 
-        # 第二行：样式设置 + 操作按钮
+        # 第二行：样式设置 + 操作按钮（同样只显示图标）
         row2 = QHBoxLayout()
         row2.setSpacing(5)
         lbl2 = QLabel("样式")
@@ -1820,6 +2147,8 @@ class EditorWindow(QMainWindow):
         row2.addWidget(lbl2)
         self.color_btn = QPushButton()
         self.color_btn.setObjectName("colorBtn")
+        self.color_btn.setFixedSize(30, 30)
+        self.color_btn.setCursor(Qt.PointingHandCursor)
         self.color_btn.clicked.connect(self._pick_color)
         self._update_color_btn()
         row2.addWidget(self.color_btn)
@@ -1842,22 +2171,16 @@ class EditorWindow(QMainWindow):
         lbl3 = QLabel("操作")
         lbl3.setObjectName("section")
         row2.addWidget(lbl3)
-        undo_btn = QPushButton("撤销")
-        undo_btn.setToolTip("撤销 Ctrl+Z")
-        undo_btn.clicked.connect(self.undo)
-        row2.addWidget(undo_btn)
-        copy_btn = QPushButton("只复制截图")
-        copy_btn.setToolTip("复制到剪贴板，窗口保持打开  Ctrl+C")
-        copy_btn.clicked.connect(lambda: self.copy(False))
-        row2.addWidget(copy_btn)
-        copy_close_btn = QPushButton("复制并关闭")
-        copy_close_btn.setToolTip("复制到剪贴板并自动关闭窗口  Ctrl+Shift+C")
-        copy_close_btn.clicked.connect(lambda: self.copy(True))
-        row2.addWidget(copy_close_btn)
-        save_btn = QPushButton("保存")
-        save_btn.setToolTip("保存图片 Ctrl+S")
-        save_btn.clicked.connect(self.save)
-        row2.addWidget(save_btn)
+        row2.addWidget(self._icon_button(
+            "undo", "撤销（Ctrl+Z）", self.undo))
+        row2.addWidget(self._icon_button(
+            "copy", "只复制截图（Ctrl+C）\n复制到剪贴板，窗口保持打开",
+            lambda: self.copy(False)))
+        row2.addWidget(self._icon_button(
+            "copyClose", "复制并关闭（Ctrl+Shift+C）\n复制到剪贴板并自动关闭窗口",
+            lambda: self.copy(True)))
+        row2.addWidget(self._icon_button(
+            "save", "保存图片（Ctrl+S）", self.save))
         row2.addStretch(1)
         rows.addLayout(row2)
 
@@ -1894,7 +2217,6 @@ class EditorWindow(QMainWindow):
 
     def _update_color_btn(self):
         """画一个调色板图标（含当前颜色指示点）作为按钮图标。"""
-        from PyQt5.QtCore import QSize
         pm = QPixmap(22, 22)
         pm.fill(Qt.transparent)
         p = QPainter(pm)
@@ -1915,7 +2237,7 @@ class EditorWindow(QMainWindow):
         p.drawEllipse(8, 8, 7, 7)
         p.end()
         self.color_btn.setIcon(QIcon(pm))
-        self.color_btn.setIconSize(QSize(22, 22))
+        self.color_btn.setIconSize(QSize(20, 20))
         self.color_btn.setToolTip("标注颜色：" + self.color.name() + "（点击更换）")
 
     def _on_setting_changed(self):
@@ -2653,8 +2975,9 @@ class TrayApp(QObject):
 
     def _build_menu(self):
         menu = QMenu()
-        # 长截图放在菜单最上方并配图标，作为最醒目的入口
-        self.act_long = QAction(self.icon, "长截图（滚动拼接）", menu)
+        # 长截图放在菜单最上方并配专属图标，作为最醒目的入口
+        self.act_long = QAction(make_icon("longshot", 22, "#166534", "#FFFFFF"),
+                                "长截图（滚动拼接）", menu)
         self.act_long.triggered.connect(self.start_long_capture)
         f = self.act_long.font()
         f.setBold(True)
