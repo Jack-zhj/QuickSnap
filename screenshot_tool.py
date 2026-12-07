@@ -688,6 +688,7 @@ class LongCapture(QObject):
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
     progress = pyqtSignal(int)
+    occluder_moved = pyqtSignal()   # 控制条与取景区重叠、被隐藏（让托盘提示用户）
 
     INTERVAL = 130           # 抓帧间隔（毫秒）
     START_DELAY = 320        # 首帧前等待，确保取景浮层完全消失
@@ -704,7 +705,8 @@ class LongCapture(QObject):
         self.last_scroll = 0     # 最近一次确认的滚动量，用于消除重复排版的歧义
         self.stopped = False
         self.truncated = False   # 是否因达到像素上限而提前结束
-        self.occluder = None     # 可能落在取景区域内的控件（悬浮控制条），抓帧前临时隐藏
+        self.occluder = None     # 可能落在取景区域内的控件（悬浮控制条），抓帧前隐藏
+        self.occluder_hidden = False  # 已隐藏且保持隐藏，避免每帧来回闪
         self.timer = QTimer(self)
         self.timer.setInterval(self.INTERVAL)
         self.timer.timeout.connect(self._step)
@@ -757,15 +759,16 @@ class LongCapture(QObject):
 
     def _grab(self):
         occ = self.occluder
-        restore = False
-        # 控制条若与取景区域相交，会把自己拍进长图，抓帧瞬间先隐藏
-        if occ is not None and occ.isVisible() and occ.geometry().intersects(self.rect):
+        # 控制条若与取景区域相交会把自己拍进长图。只隐藏一次并保持隐藏：
+        # 旧写法每帧 hide → 抓屏 → show，等于以 7.7Hz 让控制条反复消失又出现，
+        # 这就是"停止按钮那一栏不停闪烁"的另一个来源。
+        if (occ is not None and not self.occluder_hidden and occ.isVisible()
+                and occ.geometry().intersects(self.rect)):
             occ.hide()
+            self.occluder_hidden = True
             QApplication.processEvents()
-            restore = True
+            self.occluder_moved.emit()
         pm = grab_region(self.rect)
-        if restore:
-            occ.show()
         # 高 DPI 下抓取结果可能相差 1 像素：统一尺寸，否则重叠匹配会失效
         if not pm.isNull() and pm.size() != self.rect.size():
             pm = pm.scaled(self.rect.size(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
@@ -870,26 +873,36 @@ class LongCaptureBar(QWidget):
     stop_save_requested = pyqtSignal()
     cancel_requested = pyqtSignal()
 
-    BAR_H = 66
+    BAR_H = 60
+    BAR_W = 500
+    RADIUS = 12
+    TEXT_W = 300            # 文案区固定宽度：悬停提示换文案时不能挤动右侧按钮
+    PROGRESS_MIN_DT = 0.2    # 进度文字最小刷新间隔（秒）
 
     def __init__(self):
         super().__init__(None)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
-        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self._default_hint = ("缓慢滚动目标窗口（滚轮 / 拖动滚动条）"
-                              "· 完成后点 ■ 停止并编辑，或点 ↓ 直接保存")
+        # 关键：不能用 WA_TranslucentBackground。半透明窗口每次子控件刷新都要把
+        # 整窗重新合成一遍，连续刷进度时会被抓屏抓到"透明中间帧"——表现就是
+        # 按钮底色与图标一起发虚闪烁。改成不透明窗口 + 圆角遮罩，由 GDI 直接
+        # 绘制到窗口 DC，不存在合成中间态，进度怎么刷都不会闪。
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self._default_hint = "缓慢滚动 · ■ 停止并编辑 / ↓ 直接保存"
+        self._last_progress_at = 0.0
 
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(18, 10, 14, 10)
+        lay.setContentsMargins(18, 9, 14, 9)
         lay.setSpacing(10)
 
         col = QVBoxLayout()
-        col.setSpacing(2)
+        col.setSpacing(1)
         self.status = QLabel("已拼接 0 像素")
+        self.status.setFixedWidth(self.TEXT_W)
         self.status.setStyleSheet(
             "color:#EAF7EE; font-size:13px; font-weight:700; background:transparent;")
         self.hint = QLabel(self._default_hint)
+        self.hint.setFixedWidth(self.TEXT_W)
         self.hint.setStyleSheet(
             "color:rgba(234,247,238,0.72); font-size:11px; background:transparent;")
         col.addWidget(self.status)
@@ -913,15 +926,20 @@ class LongCaptureBar(QWidget):
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
         lay.addWidget(self.btn_cancel)
 
-        self.setFixedHeight(self.BAR_H)
-        # 用最长进度文案占位量出宽度，避免运行中文字被截断
-        self.status.setText("已拼接 999999 像素")
-        self.adjustSize()
-        self.setFixedWidth(self.sizeHint().width() + 10)
+        # 尺寸固定：进度数字变长、悬停提示换文案都不会引起布局重排
+        self.setFixedSize(self.BAR_W, self.BAR_H)
+        self._apply_round_mask()
         self.status.setText("正在准备采集…")
 
     def set_progress(self, height):
-        self.status.setText("已拼接 %d 像素" % int(height))
+        text = "已拼接 %d 像素" % int(height)
+        if text == self.status.text():
+            return
+        now = time.monotonic()
+        if now - self._last_progress_at < self.PROGRESS_MIN_DT:
+            return
+        self._last_progress_at = now
+        self.status.setText(text)
 
     def _show_hint(self, text):
         """按钮悬停时把说明写进提示行，代替会引发闪烁的 QToolTip。"""
@@ -940,12 +958,22 @@ class LongCaptureBar(QWidget):
         )
         return b
 
+    def _apply_round_mask(self):
+        """用圆角区域遮罩代替半透明背景，圆角外观保留、窗口本身不透明。"""
+        path = QPainterPath()
+        path.addRoundedRect(QRectF(0, 0, self.width(), self.height()),
+                            self.RADIUS, self.RADIUS)
+        self.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(QPen(QColor(110, 231, 165, 110), 1))
-        p.setBrush(QColor(22, 30, 26, 240))
-        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 12, 12)
+        # 一律画成全不透明：任何一次重绘都是完整的最终画面
+        p.fillRect(self.rect(), QColor(22, 30, 26))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(110, 231, 165, 130), 1))
+        p.drawRoundedRect(QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0),
+                          self.RADIUS, self.RADIUS)
         p.end()
 
     def move_beside(self, rect):
@@ -3115,7 +3143,7 @@ class TrayApp(QObject):
         # 长截图放在菜单最上方并配专属图标，作为最醒目的入口
         self.act_long = QAction(make_icon("longshot", 22, "#166534", "#FFFFFF"),
                                 "长截图（滚动拼接）", menu)
-        self.act_long.triggered.connect(self.start_long_capture)
+        self.act_long.triggered.connect(self._on_long_menu)
         f = self.act_long.font()
         f.setBold(True)
         self.act_long.setFont(f)
@@ -3210,6 +3238,17 @@ class TrayApp(QObject):
         self.overlay.raise_()
         self.overlay.activateWindow()
 
+    def _on_long_menu(self):
+        """托盘「长截图」：空闲时开始取景，采集途中再点则停止并进入编辑。
+
+        控制条被隐藏（与取景区域重叠）时，这里是唯一的停止入口。
+        """
+        if self.long is not None:
+            self.long_save_pending = False
+            self.long.stop()
+            return
+        self.start_long_capture()
+
     def _on_long_region(self, rect):
         if self.overlay is not None:
             self.overlay.close()
@@ -3220,6 +3259,7 @@ class TrayApp(QObject):
         self.long.failed.connect(self._on_long_failed)
         self.long.cancelled.connect(self._on_long_cancelled)
         self.long.progress.connect(self._on_long_progress)
+        self.long.occluder_moved.connect(self._on_long_bar_hidden)
 
         # 悬浮控制条：随时可停止并编辑 / 直接保存 / 取消
         self.long_bar = LongCaptureBar()
@@ -3236,6 +3276,14 @@ class TrayApp(QObject):
         self.tray.setToolTip("%s  |  长截图采集中… 已拼接 %d 像素" % (APP_NAME, height))
         if self.long_bar is not None:
             self.long_bar.set_progress(height)
+
+    def _on_long_bar_hidden(self):
+        """控制条挡住了取景区域时会被隐藏，提示改用托盘菜单停止。"""
+        self.tray.showMessage(
+            APP_NAME,
+            "悬浮控制条挡住了取景区域，已自动隐藏以免进入长图。\n"
+            "滚动完成后：右键托盘图标 →「长截图」即可停止并进入编辑。",
+            QSystemTrayIcon.Information, 5000)
 
     def _long_stop_save(self):
         """停止并直接保存到截图文件夹。"""
