@@ -13,6 +13,7 @@ import ctypes
 import math
 import os
 import sys
+import time
 from ctypes import wintypes
 from datetime import datetime
 
@@ -837,6 +838,27 @@ class LongCapture(QObject):
         self.progress.emit(self.total_h)
 
 
+class _HintButton(QPushButton):
+    """悬浮条上的图标按钮：用内置提示行代替 QToolTip。
+
+    置顶无边框窗口里 QToolTip 弹出会反复抢走 hover，导致按钮底色不停闪烁，
+    这里改成悬停时把说明写到旁边的 hint 标签上。
+    """
+
+    def __init__(self, hint, on_hint, parent=None):
+        super().__init__(parent)
+        self._hint_text = hint
+        self._on_hint = on_hint
+
+    def enterEvent(self, event):
+        self._on_hint(self._hint_text)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._on_hint("")
+        super().leaveEvent(event)
+
+
 class LongCaptureBar(QWidget):
     """长截图悬浮控制条（手动滚动模式）：实时进度 + 停止并编辑 / 直接保存 / 取消。
 
@@ -855,6 +877,8 @@ class LongCaptureBar(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self._default_hint = ("缓慢滚动目标窗口（滚轮 / 拖动滚动条）"
+                              "· 完成后点 ■ 停止并编辑，或点 ↓ 直接保存")
 
         lay = QHBoxLayout(self)
         lay.setContentsMargins(18, 10, 14, 10)
@@ -865,7 +889,7 @@ class LongCaptureBar(QWidget):
         self.status = QLabel("已拼接 0 像素")
         self.status.setStyleSheet(
             "color:#EAF7EE; font-size:13px; font-weight:700; background:transparent;")
-        self.hint = QLabel("缓慢滚动目标窗口（滚轮 / 拖动滚动条）· 完成后点 ■ 停止并编辑，或点 ↓ 直接保存")
+        self.hint = QLabel(self._default_hint)
         self.hint.setStyleSheet(
             "color:rgba(234,247,238,0.72); font-size:11px; background:transparent;")
         col.addWidget(self.status)
@@ -899,13 +923,16 @@ class LongCaptureBar(QWidget):
     def set_progress(self, height):
         self.status.setText("已拼接 %d 像素" % int(height))
 
+    def _show_hint(self, text):
+        """按钮悬停时把说明写进提示行，代替会引发闪烁的 QToolTip。"""
+        self.hint.setText(text or self._default_hint)
+
     def _mk_button(self, icon_key, tip, bg, hover, border=False, width=38):
-        b = QPushButton()
+        b = _HintButton(tip, self._show_hint)
         b.setCursor(Qt.PointingHandCursor)
         b.setFixedSize(width, 32)
         b.setIcon(make_icon(icon_key, 18, "#FFFFFF", bg if bg != "transparent" else "#161E1A"))
         b.setIconSize(QSize(18, 18))
-        b.setToolTip(tip)
         outline = "border:1px solid rgba(255,255,255,0.35);" if border else "border:none;"
         b.setStyleSheet(
             "QPushButton{background:%s;%sborder-radius:6px;padding:0;}"
@@ -962,6 +989,8 @@ class LongSelectOverlay(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
         self.setCursor(Qt.CrossCursor)
         self.setMouseTracking(True)
+        # 整个窗口都由 paintEvent 画满，声明不透明可省掉背景擦除，避免重绘闪白
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
 
         self.fullpix, self.desktop_rect = grab_screens()
         self.setGeometry(self.desktop_rect)
@@ -971,6 +1000,7 @@ class LongSelectOverlay(QWidget):
         self.done = False
         self.sel = QRect()
         self._cursor = QPoint()   # 当前鼠标位置，用于十字准线
+        self._last_repaint = 0.0
         self._build_panel()
 
     # ---------- 操作面板 ----------
@@ -993,7 +1023,7 @@ class LongSelectOverlay(QWidget):
         tip.setStyleSheet("color:rgba(234,247,238,0.66);font-size:11px;background:transparent;")
         lay.addWidget(tip)
 
-        tip2 = QLabel("点 ▶ 开始采集，滚轮或拖动滚动条向下滚动")
+        tip2 = QLabel("▶ 开始采集 · 滚轮 / 滚动条向下滚动 · Esc 取消")
         tip2.setStyleSheet("color:rgba(134,239,172,0.86);font-size:11px;background:transparent;")
         lay.addWidget(tip2)
 
@@ -1005,7 +1035,9 @@ class LongSelectOverlay(QWidget):
         self.btn_cancel.setFixedSize(36, 32)
         self.btn_cancel.setIcon(make_icon("close", 18, "#EAF7EE", "#161E1A"))
         self.btn_cancel.setIconSize(QSize(18, 18))
-        self.btn_cancel.setToolTip("取消长截图（Esc）")
+        # 注意：这个窗口是置顶无边框的全屏窗口，按钮上不能挂 tooltip。
+        # QToolTip 会弹在光标处触发按钮 Leave/Enter 反复切换，导致按钮底色不停闪烁。
+        # 用法说明写进面板正文，不再依赖悬停提示。
         self.btn_cancel.setStyleSheet(
             "QPushButton{background:transparent;"
             "border:1px solid rgba(255,255,255,0.35);border-radius:6px;padding:0;}"
@@ -1016,10 +1048,8 @@ class LongSelectOverlay(QWidget):
         self.btn_start = QPushButton()
         self.btn_start.setCursor(Qt.PointingHandCursor)
         self.btn_start.setFixedSize(46, 32)
-        self.btn_start.setDefault(True)
         self.btn_start.setIcon(make_icon("play", 18, "#FFFFFF", "#16A34A"))
         self.btn_start.setIconSize(QSize(18, 18))
-        self.btn_start.setToolTip("开启长截图（Enter）\n开始后缓慢向下滚动目标窗口即可连续采集")
         self.btn_start.setStyleSheet(
             "QPushButton{background:#16A34A;border:none;border-radius:6px;padding:0;}"
             "QPushButton:hover{background:#15803D;}"
@@ -1046,10 +1076,23 @@ class LongSelectOverlay(QWidget):
             (sel.right() - w, sel.top() - gap - h),
         ]
         screen = QRect(0, 0, self.width(), self.height())
+        # 松手时光标就停在选区角上，面板若紧贴光标会压住按钮，
+        # 悬停态在边界上反复抖动（按钮底色闪），因此留出一圈安全距离。
+        cur = self.mapFromGlobal(QCursor.pos())
+        clearance = 30
+        fallback = None
         for x, y in spots:
-            if screen.contains(QRect(x, y, w, h)):
+            g = QRect(x, y, w, h)
+            if not screen.contains(g):
+                continue
+            if fallback is None:
+                fallback = g
+            if not g.adjusted(-clearance, -clearance, clearance, clearance).contains(cur):
                 self.panel.move(x, y)
                 return
+        if fallback is not None:
+            self.panel.move(fallback.topLeft())
+            return
         self.panel.move(max(8, sel.right() - w - 8), max(8, sel.top() + 8))
 
     # ---------- 绘制 ----------
@@ -1063,7 +1106,10 @@ class LongSelectOverlay(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.drawPixmap(0, 0, self.fullpix)
+        if self.fullpix.isNull():
+            p.fillRect(self.rect(), Qt.black)
+        else:
+            p.drawPixmap(0, 0, self.fullpix)
 
         cur = self._live_rect()
         if cur.width() < 2 or cur.height() < 2:
@@ -1173,12 +1219,29 @@ class LongSelectOverlay(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event):
-        self._cursor = event.pos()
+        pos = event.pos()
+        changed = pos != self._cursor
+        self._cursor = pos
         if self.dragging:
-            self.end = event.pos()
+            self.end = pos
+            self.update()
+            return
+        if not self.sel.isEmpty():
+            # 取景已确认、面板已显示：画面不再随鼠标变化，不再重绘。
+            # 旧版这里每次都整屏重绘，会把操作面板一起重刷，看起来像在闪。
+            return
+        if not changed:
+            return
+        now = time.monotonic()
+        if now - self._last_repaint < 0.03:   # 限制在 ~33fps，十字准线跟随足够顺滑
+            return
+        self._last_repaint = now
         self.update()
 
     def leaveEvent(self, event):
+        if not self.sel.isEmpty():
+            super().leaveEvent(event)
+            return
         self._cursor = QPoint()
         self.update()
         super().leaveEvent(event)
@@ -1231,7 +1294,56 @@ WNDPROC = ctypes.WINFUNCTYPE(wintypes.LPARAM, wintypes.HWND, wintypes.UINT,
 WM_APP_QUIT = 0x8001
 WM_APP_REBIND = 0x8002
 WM_APP_REBIND_LONG = 0x8003
+WM_APP_ACTIVATE = 0x8004          # 第二个实例唤醒已运行实例
 ERROR_CLASS_ALREADY_EXISTS = 1410
+
+
+# ---------------------------------------------------------------- 单实例保护
+# 每台设备只允许运行一个 QuickSnap：用命名互斥体做硬性互斥（进程退出自动释放），
+# 再靠一个隐藏顶层窗口把「重复启动」转成「唤醒已有实例」，避免第二个进程静默无反应。
+SINGLE_MUTEX_NAME = "Local\\QuickSnap.SingleInstance.v1"
+IPC_CLASS_NAME = "QuickSnapIPC"
+IPC_WINDOW_TITLE = "QuickSnap.Main"
+ERROR_ALREADY_EXISTS = 183
+
+_single_mutex = None
+
+
+def acquire_single_instance():
+    """取得单实例锁；返回 False 表示本机已有实例在运行。"""
+    global _single_mutex
+    if sys.platform != "win32":
+        return True
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    handle = k32.CreateMutexW(None, True, SINGLE_MUTEX_NAME)
+    if not handle:
+        return True                      # 互斥体都建不出来时不阻止启动
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+        k32.CloseHandle(handle)
+        return False
+    _single_mutex = handle               # 句柄随进程存活，退出时系统自动释放
+    return True
+
+
+def notify_running_instance():
+    """唤醒已运行实例（弹出托盘菜单），返回是否找到目标窗口。"""
+    if sys.platform != "win32":
+        return False
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    u.FindWindowW.restype = wintypes.HWND
+    u.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT,
+                               wintypes.WPARAM, wintypes.LPARAM]
+    u.PostMessageW.restype = wintypes.BOOL
+    hwnd = u.FindWindowW(IPC_CLASS_NAME, None)
+    if not hwnd:
+        hwnd = u.FindWindowW(None, IPC_WINDOW_TITLE)
+    if not hwnd:
+        return False
+    u.PostMessageW(hwnd, WM_APP_ACTIVATE, 0, 0)
+    return True
 
 
 class MSG(ctypes.Structure):
@@ -1260,6 +1372,7 @@ class HotKeyWorker(QObject):
     editor_triggered = pyqtSignal()   # F1：截图进编辑
     clipboard_triggered = pyqtSignal()  # Alt+A~L：截图直接进剪贴板
     long_triggered = pyqtSignal()     # Ctrl+Alt+L：长截图
+    activate_requested = pyqtSignal()  # 第二个实例重复启动：唤醒本实例
     status = pyqtSignal(dict)
 
     def __init__(self):
@@ -1272,9 +1385,11 @@ class HotKeyWorker(QObject):
         u.GetMessageW.argtypes = [ctypes.POINTER(MSG), wintypes.HWND,
                                   wintypes.UINT, wintypes.UINT]
         self.hwnd = None
+        self.ipc_hwnd = None
         self.registered_ids = []
         self.states = {"editor": "", "f1": False, "clip": "", "long": ""}
         self._wndproc = WNDPROC(self._on_message)
+        self._ipc_wndproc = WNDPROC(self._on_ipc_message)
 
     def _on_message(self, hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
@@ -1294,6 +1409,26 @@ class HotKeyWorker(QObject):
             self._do_rebind_long(int(wparam), int(lparam))
         return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _on_ipc_message(self, hwnd, msg, wparam, lparam):
+        if msg == WM_APP_ACTIVATE:
+            self.activate_requested.emit()
+            return 0
+        return self.user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _create_ipc_window(self, hinst):
+        """创建一个隐藏的顶层窗口，供重复启动的进程 FindWindowW 找到并唤醒。"""
+        u = self.user32
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._ipc_wndproc
+        wc.hInstance = hinst
+        wc.lpszClassName = IPC_CLASS_NAME
+        if not u.RegisterClassW(ctypes.byref(wc)):
+            if ctypes.get_last_error() != ERROR_CLASS_ALREADY_EXISTS:
+                return
+        # 不带 WS_VISIBLE：窗口存在但不显示、不占任务栏，FindWindowW 仍可按类名查到
+        self.ipc_hwnd = u.CreateWindowExW(0, IPC_CLASS_NAME, IPC_WINDOW_TITLE,
+                                          0, 0, 0, 0, 0, None, None, hinst, None)
+
     def run(self):
         try:
             u = self.user32
@@ -1310,6 +1445,7 @@ class HotKeyWorker(QObject):
             # HWND_MESSAGE：消息专用窗口，不显示、不占任务栏
             self.hwnd = u.CreateWindowExW(0, class_name, "QuickSnap", 0, 0, 0, 0, 0,
                                           wintypes.HWND(-3), None, hinst, None)
+            self._create_ipc_window(hinst)
             states = self.states
             for i, (text, mods, vk) in enumerate(HOTKEY_CANDIDATES):
                 if u.RegisterHotKey(self.hwnd, HOTKEY_ID + i, mods, vk):
@@ -2953,6 +3089,7 @@ class TrayApp(QObject):
             self.worker.editor_triggered.connect(lambda: self.start_capture("editor"))
             self.worker.clipboard_triggered.connect(lambda: self.start_capture("clipboard"))
             self.worker.long_triggered.connect(self.start_long_capture)
+            self.worker.activate_requested.connect(self._on_activate_requested)
             self.worker.status.connect(self._on_hotkey_status)
             self.thread.start()
 
@@ -3018,6 +3155,18 @@ class TrayApp(QObject):
             self.start_capture()
         elif reason == QSystemTrayIcon.Trigger:
             self.tray.contextMenu().popup(QCursor.pos())
+
+    def _on_activate_requested(self):
+        """第二个进程被重复启动时：提示已在运行，并把托盘菜单弹出来供直接使用。"""
+        try:
+            self.tray.showMessage(
+                APP_NAME, "QuickSnap 已在运行，已为你打开托盘菜单。",
+                QSystemTrayIcon.Information, 2000)
+        except Exception:
+            pass
+        menu = self.tray.contextMenu()
+        if menu is not None:
+            menu.popup(QCursor.pos())
 
     def start_capture(self, mode="editor"):
         if self.overlay is not None:
@@ -3279,6 +3428,13 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    # 单实例：每台设备只允许一个进程；重复启动只唤醒已有实例，然后自己退出
+    if not acquire_single_instance():
+        for _ in range(15):
+            if notify_running_instance():
+                break
+            time.sleep(0.12)          # 老实例可能还在初始化，稍等再找一次
+        return
     tray_app = TrayApp(app)
     sys.exit(app.exec_())
 
