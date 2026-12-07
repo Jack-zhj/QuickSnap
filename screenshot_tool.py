@@ -10,6 +10,7 @@ QuickSnap - 轻量截图工具
 
 import bisect
 import ctypes
+import gc
 import math
 import os
 import sys
@@ -23,8 +24,8 @@ from PyQt5.QtCore import (
 )
 from PyQt5.QtGui import (
     QBrush, QColor, QCursor, QFont, QGuiApplication, QIcon, QImage,
-    QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion,
-    QTextCharFormat, QTextCursor, QTextDocument,
+    QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPixmapCache, QPolygonF,
+    QRegion, QTextCharFormat, QTextCursor, QTextDocument,
 )
 from PyQt5.QtWidgets import (
     QAction, QApplication, QButtonGroup, QCheckBox, QColorDialog,
@@ -442,6 +443,76 @@ def make_app_icon():
     return icon
 
 
+# ---------------------------------------------------------------- 内存回收
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_psapi = ctypes.WinDLL("psapi", use_last_error=True)
+_kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_psapi.GetProcessMemoryInfo.argtypes = [
+    wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters), wintypes.DWORD]
+_psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+_psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
+_psapi.EmptyWorkingSet.restype = wintypes.BOOL
+
+MEM_TARGET = 8 * 1024 * 1024    # 工作集高于此值就回收（含 OCR 引擎这类常驻页）
+MEM_MIN_INTERVAL = 8.0          # 两次回收的最小间隔（秒）
+_last_trim_at = [0.0]
+
+
+def working_set_bytes():
+    """当前进程工作集大小（任务管理器「内存」列看到的就是它）。"""
+    pmc = _ProcessMemoryCounters()
+    pmc.cb = ctypes.sizeof(pmc)
+    if _psapi.GetProcessMemoryInfo(_kernel32.GetCurrentProcess(),
+                                   ctypes.byref(pmc), pmc.cb):
+        return int(pmc.WorkingSetSize)
+    return 0
+
+
+def trim_working_set(force=False):
+    """把已用不上的物理页交还系统，压住常驻工作集。
+
+    PyInstaller + Qt 的代码页和位图缓冲区会长期占着工作集，空闲时也不放手。
+    EmptyWorkingSet 会把它们退回系统的备用链表（内容仍有效，下次用到时由系统
+    重新换入），任务管理器里的内存占用因此明显回落，功能与响应速度不受影响。
+    """
+    now = time.monotonic()
+    if not force and now - _last_trim_at[0] < MEM_MIN_INTERVAL:
+        return False
+    if not force and working_set_bytes() < MEM_TARGET:
+        return False
+    _last_trim_at[0] = now
+    try:
+        return bool(_psapi.EmptyWorkingSet(_kernel32.GetCurrentProcess()))
+    except Exception:
+        return False
+
+
+def release_memory(force_trim=True):
+    """清掉 Qt 位图缓存并回收 Python 垃圾，再压低工作集。"""
+    try:
+        QPixmapCache.clear()
+    except Exception:
+        pass
+    gc.collect()
+    if force_trim:
+        trim_working_set(force=True)
+
+
 # ---------------------------------------------------------------- 屏幕抓取
 def grab_screens():
     """抓取所有显示器并拼成一张虚拟桌面图，返回 (QPixmap, 虚拟桌面 QRect)。"""
@@ -692,7 +763,7 @@ class LongCapture(QObject):
 
     INTERVAL = 130           # 抓帧间隔（毫秒）
     START_DELAY = 320        # 首帧前等待，确保取景浮层完全消失
-    MAX_PIXELS = 90_000_000  # 长图总像素上限（约 360MB RGB32），避免内存爆掉
+    MAX_PIXELS = 36_000_000  # 长图总像素上限（约 144MB RGB32），避免内存被一张图撑爆
 
     def __init__(self, rect):
         super().__init__()
@@ -743,18 +814,22 @@ class LongCapture(QObject):
         if not self.parts:
             # 一帧都没采到（例如刚开启就点停止）：直接抓当前画面兜底
             return self._grab()
-        w = self.parts[0].width()
-        h = sum(p.height() for p in self.parts)
+        # 先摘出片段列表：合成完即释放，避免长图交付后这些整帧仍挂在内存里
+        parts = self.parts
+        self.parts = []
+        w = parts[0].width()
+        h = sum(p.height() for p in parts)
         if h <= 0 or w <= 0:
             return QPixmap()
         out = QPixmap(w, h)
         out.fill(Qt.white)
         p = QPainter(out)
         y = 0
-        for part in self.parts:
+        for part in parts:
             p.drawPixmap(0, y, part)
             y += part.height()
         p.end()
+        parts.clear()
         return out
 
     def _grab(self):
@@ -2139,8 +2214,12 @@ class TextEditor(QTextEdit):
 
 # ---------------------------------------------------------------- 标注窗口
 class EditorWindow(QMainWindow):
+    closed = pyqtSignal()   # 窗口已关闭：让 TrayApp 立刻断引用，否则整图位图会一直挂着
+
     def __init__(self, pixmap, icon):
         super().__init__()
+        # 关闭即销毁 C++ 对象，避免窗口树和整图缓冲常驻
+        self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.icon = icon
         self.setWindowIcon(icon)
         self.setWindowTitle("截图标注 - " + APP_NAME)
@@ -3069,6 +3148,15 @@ class EditorWindow(QMainWindow):
 
     def closeEvent(self, event):
         self.commit_text_editor()
+        self.closed.emit()
+        # 主动断开整图引用：关闭后 original/preview/canvas 位图不再需要，
+        # 留着等 GC 会让每次截图都白占几 MB 直到下次截图才回收
+        self.original = QPixmap()
+        self.preview = None
+        self.ops = []
+        self.stamp_src = None
+        self.text_editor = None
+        self.selected_op = None
         super().closeEvent(event)
 
 
@@ -3107,6 +3195,12 @@ class TrayApp(QObject):
         self._ensure_autostart()
         self.autostart.setChecked(self._is_autostart())
         self.tray.show()
+
+        # 空闲时定期回收工作集：常驻内存因此长期稳定在低位
+        self.mem_timer = QTimer(self)
+        self.mem_timer.setInterval(6000)
+        self.mem_timer.timeout.connect(self._idle_trim)
+        self.mem_timer.start()
 
         if sys.platform == "win32":
             self.worker = HotKeyWorker()
@@ -3218,10 +3312,31 @@ class TrayApp(QObject):
         if self.capture_mode == "clipboard":
             QApplication.clipboard().setPixmap(pixmap)
             return
+        self._open_editor(pixmap)
+
+    def _open_editor(self, pixmap):
+        """统一创建标注窗口，并在关闭时立刻断引用、回收内存。"""
+        if pixmap is None or pixmap.isNull():
+            return
         self.editor = EditorWindow(pixmap, self.icon)
+        self.editor.closed.connect(self._on_editor_closed)
         self.editor.show()
         self.editor.raise_()
         self.editor.activateWindow()
+
+    def _on_editor_closed(self):
+        self.editor = None
+        release_memory()
+
+    def _idle_trim(self):
+        """定期压低工作集。
+
+        只在「取景 / 长截图采集」进行时跳过——那是连续抓帧阶段，换页会掉帧；
+        标注窗口打开着也照常回收，靠系统按需换入，不影响绘制手感。
+        """
+        if self.overlay is not None or self.long is not None:
+            return
+        trim_working_set()
 
     def start_long_capture(self):
         """长截图：全屏取景 → 手动滚动采集 → 停止后进入编辑页。"""
@@ -3330,10 +3445,7 @@ class TrayApp(QObject):
             else:
                 QMessageBox.warning(None, "保存失败", "无法写入文件：\n" + path)
             return
-        self.editor = EditorWindow(pixmap, self.icon)
-        self.editor.show()
-        self.editor.raise_()
-        self.editor.activateWindow()
+        self._open_editor(pixmap)
 
     def _on_long_cancelled(self):
         self.long = None
